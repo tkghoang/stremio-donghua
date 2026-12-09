@@ -348,4 +348,19 @@ builder.defineStreamHandler(async ({ id }) => {
             if (streamUrl) {
                 const epText = cleanEpisodeTitle(found.name) || (!Number.isNaN(targetNum) ? targetNum : epSlug);
                 streams.push({
-                    name: "
+                    name: "NguonC Vietsub",
+                    title: `🇻🇳 ${srv.server_name || "NguonC"} - Tập ${epText}`,
+                    url: streamUrl
+                });
+            }
+        }
+
+        return { streams, cacheMaxAge: 20 };
+    } catch (err) {
+        console.error("Stream Error:", err.message);
+        return { streams: [], cacheMaxAge: 0 };
+    }
+});
+
+const PORT = process.env.PORT || 7000;
+serveHTTP(builder.getInterface(), { port: PORT });
