@@ -299,4 +299,40 @@ builder.defineStreamHandler(async ({ id }) => {
         if (opRes.status === "fulfilled" && opRes.value?.episodes) {
             for (const server of opRes.value.episodes) {
                 const found = (server.server_data || []).find(
-                    ep => ep.
+                    ep => ep.slug === epSlug || normalizeEp(ep.name) === targetEpNum
+                );
+                if (found?.link_m3u8) {
+                    streams.push({
+                        name: "OPhim",
+                        title: `${server.server_name} - Tập ${found.name} (HD/1080p)`,
+                        url: found.link_m3u8
+                    });
+                }
+            }
+        }
+
+        // 3. Lấy link từ NguonC
+        if (ncRes.status === "fulfilled" && ncRes.value?.movie?.episodes) {
+            for (const server of ncRes.value.movie.episodes) {
+                const found = (server.items || []).find(
+                    ep => ep.slug === epSlug || normalizeEp(ep.name) === targetEpNum
+                );
+                if (found?.m3u8) {
+                    streams.push({
+                        name: "NguonC",
+                        title: `${server.server_name} - Tập ${found.name} (HD/1080p)`,
+                        url: found.m3u8
+                    });
+                }
+            }
+        }
+
+        return { streams };
+    } catch (err) {
+        console.error("Stream Error:", err.message);
+        return { streams: [] };
+    }
+});
+
+const PORT = process.env.PORT || 7000;
+serveHTTP(builder.getInterface(), { port: PORT });
