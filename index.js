@@ -477,4 +477,20 @@ builder.defineStreamHandler(async ({ id }) => {
                 if (found?.link_m3u8) {
                     const epLabel = cleanEpisodeTitle(found.name) || targetEpNum;
                     streams.push({
-                        name: "KK
+                        name: "KKPhim Vietsub",
+                        title: `🇻🇳 ${server.server_name} - Tập ${epLabel} (1080p)`,
+                        url: found.link_m3u8
+                    });
+                }
+            }
+        }
+
+        return { streams };
+    } catch (err) {
+        console.error("Stream Error:", err.message);
+        return { streams: [] };
+    }
+});
+
+const PORT = process.env.PORT || 7000;
+serveHTTP(builder.getInterface(), { port: PORT });
