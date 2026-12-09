@@ -286,11 +286,12 @@ builder.defineMetaHandler(async ({ id }) => {
         if (opEps.length > bestEpisodes.length) bestEpisodes = opEps;
         if (ncEps.length > bestEpisodes.length) bestEpisodes = ncEps;
 
-        const videos = bestEpisodes.map((ep, index) => ({
+        const totalEps = bestEpisodes.length;
+        const videos = [...bestEpisodes].reverse().map((ep, index) => ({
             id: `dh3d:${slug}:${ep.slug}`,
             title: `Tập ${ep.name}`,
             season: 1,
-            episode: index + 1,
+            episode: totalEps - index,
             released: new Date(movie.modified?.time || Date.now()).toISOString()
         }));
 
