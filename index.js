@@ -17,7 +17,8 @@ const SOURCES = {
     }
 };
 
-const PAGE_LIMIT = 48;
+// Tăng số lượng phim mỗi lần tải để hiện được nhiều phim hoạt hình Trung Quốc hơn
+const PAGE_LIMIT = 100;
 const cache = new Map();
 const CACHE_TTL = 10 * 60 * 1000;
 
@@ -30,7 +31,7 @@ async function fetchWithCache(url, isText = false) {
     }
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 8000);
+    const timeout = setTimeout(() => controller.abort(), 10000);
 
     try {
         const res = await fetch(url, {
@@ -59,10 +60,14 @@ function formatPoster(url, imgBase = "") {
 
 function isChineseDonghua(item) {
     const countries = item.country || [];
-    return countries.some(c =>
+    if (countries.some(c =>
         c.slug === "trung-quoc" ||
         (c.name && c.name.toLowerCase().includes("trung quốc"))
-    );
+    )) {
+        return true;
+    }
+    const text = `${item.name || ""} ${item.origin_name || ""} ${item.original_name || ""}`.toLowerCase();
+    return /[\u4e00-\u9fff]/.test(text);
 }
 
 function normalizeEp(val) {
@@ -191,7 +196,7 @@ async function searchNyaaTorrents(originName, epNum) {
 
 const manifest = {
     id: "community.donghua3d.vn",
-    version: "3.0.5",
+    version: "3.0.6",
     name: "Hoạt Hình 3D Trung Quốc (4K Torrent + Vietsub)",
     description: "Gộp Nyaa.si (4K/1080p gốc) + NguonC + OPhim + KKPhim",
     resources: ["catalog", "meta", "stream"],
@@ -224,7 +229,7 @@ const manifest = {
 
 const builder = new addonBuilder(manifest);
 
-// 1. DANH MỤC & TÌM KIẾM (GỘP CHUNG NGUONC + OPHIM + KKPHIM VÀO DANH MỤC ĐẦU)
+// 1. DANH MỤC & TÌM KIẾM (LẤY TRỌN VẸN PHIM TỪ CẢ 3 NGUỒN)
 builder.defineCatalogHandler(async ({ id, extra }) => {
     try {
         const skip = parseInt(extra.skip) || 0;
@@ -233,8 +238,8 @@ builder.defineCatalogHandler(async ({ id, extra }) => {
         if (extra.search) {
             const kw = encodeURIComponent(extra.search);
             const [kkRes, opRes, ncRes] = await Promise.allSettled([
-                fetchWithCache(`${SOURCES.kkphim.api}/v1/api/tim-kiem?keyword=${kw}&limit=24`),
-                fetchWithCache(`${SOURCES.ophim.api}/v1/api/tim-kiem?keyword=${kw}&limit=24`),
+                fetchWithCache(`${SOURCES.kkphim.api}/v1/api/tim-kiem?keyword=${kw}&limit=60`),
+                fetchWithCache(`${SOURCES.ophim.api}/v1/api/tim-kiem?keyword=${kw}&limit=60`),
                 fetchWithCache(`${SOURCES.nguonc.api}/films/search?keyword=${kw}`)
             ]);
 
@@ -292,39 +297,33 @@ builder.defineCatalogHandler(async ({ id, extra }) => {
             };
         }
 
-        // Catalog chính "donghua-moi-cap-nhat": gộp NguonC + OPhim + KKPhim để có đầy đủ phim từ cả 3 nguồn
-        const perSourceLimit = Math.max(12, Math.ceil(PAGE_LIMIT / 3));
+        // Catalog chính: lấy đầy đủ tất cả phim hoạt hình Trung Quốc từ cả 3 nguồn ở trang tương ứng
         const [ncRes, opRes, kkRes] = await Promise.allSettled([
             fetchWithCache(`${SOURCES.nguonc.api}/films/danh-sach/hoat-hinh?page=${page}`),
-            fetchWithCache(`${SOURCES.ophim.api}/v1/api/danh-sach/hoat-hinh?page=${page}&country=trung-quoc&limit=${perSourceLimit}`),
-            fetchWithCache(`${SOURCES.kkphim.api}/v1/api/danh-sach/hoat-hinh?page=${page}&country=trung-quoc&limit=${perSourceLimit}`)
+            fetchWithCache(`${SOURCES.ophim.api}/v1/api/danh-sach/hoat-hinh?page=${page}&country=trung-quoc&limit=${PAGE_LIMIT}`),
+            fetchWithCache(`${SOURCES.kkphim.api}/v1/api/danh-sach/hoat-hinh?page=${page}&country=trung-quoc&limit=${PAGE_LIMIT}`)
         ]);
 
         const mergedCatalog = new Map();
         const pushMerged = (items, imgBase, sourceTag, isNguonC = false) => {
-            let count = 0;
             for (const item of items) {
-                if (!item?.slug) continue;
+                if (!item?.slug || mergedCatalog.has(item.slug)) continue;
                 const isChina = isNguonC ? true : (isChineseDonghua(item) || item.type === "hoathinh");
                 if (!isChina) continue;
 
-                if (!mergedCatalog.has(item.slug)) {
-                    const epText = item.episode_current || item.current_episode || "";
-                    const origText = item.origin_name || item.original_name || "";
-                    mergedCatalog.set(item.slug, {
-                        id: `dh3d:${item.slug}`,
-                        type: "series",
-                        name: item.name,
-                        poster: formatPoster(item.poster_url || item.thumb_url, imgBase),
-                        description: `[${sourceTag}] ${origText}${epText ? ` - ${epText}` : ""}`
-                    });
-                }
-                count++;
-                if (!isNguonC && count >= perSourceLimit) break;
+                const epText = item.episode_current || item.current_episode || "";
+                const origText = item.origin_name || item.original_name || "";
+                mergedCatalog.set(item.slug, {
+                    id: `dh3d:${item.slug}`,
+                    type: "series",
+                    name: item.name,
+                    poster: formatPoster(item.poster_url || item.thumb_url, imgBase),
+                    description: `[${sourceTag}] ${origText}${epText ? ` - ${epText}` : ""}`
+                });
             }
         };
 
-        if (ncRes.status === "fulfilled") pushMerged((ncRes.value?.items || []).slice(0, perSourceLimit), "", "NguonC", true);
+        if (ncRes.status === "fulfilled") pushMerged(ncRes.value?.items || [], "", "NguonC", true);
         if (opRes.status === "fulfilled") pushMerged(opRes.value?.data?.items || [], SOURCES.ophim.img, "OPhim");
         if (kkRes.status === "fulfilled") pushMerged(kkRes.value?.data?.items || [], SOURCES.kkphim.img, "KKPhim");
 
