@@ -3,7 +3,6 @@ const { addonBuilder, serveHTTP } = require("stremio-addon-sdk");
 const API_BASE = "https://phimapi.com";
 const IMG_BASE = "https://phimimg.com/";
 
-// Cache tạm trong RAM 10 phút để chuyển tập nhanh, tránh gọi API liên tục
 const cache = new Map();
 const CACHE_TTL = 10 * 60 * 1000;
 
@@ -13,7 +12,12 @@ async function fetchWithCache(url) {
         const cached = cache.get(url);
         if (now - cached.time < CACHE_TTL) return cached.data;
     }
-    const res = await fetch(url);
+    const res = await fetch(url, {
+        headers: {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Accept": "application/json"
+        }
+    });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     cache.set(url, { time: now, data });
@@ -25,10 +29,9 @@ function formatPoster(url) {
     return url.startsWith("http") ? url : `${IMG_BASE}${url}`;
 }
 
-// 1. Khai báo thông tin Add-on
 const manifest = {
     id: "community.donghua3d.vn",
-    version: "1.0.0",
+    version: "1.0.1",
     name: "Hoạt Hình 3D Trung Quốc",
     description: "Tổng hợp Tu Tiên, Huyền Huyễn 3D Vietsub không quảng cáo",
     resources: ["catalog", "meta", "stream"],
@@ -49,7 +52,6 @@ const manifest = {
 
 const builder = new addonBuilder(manifest);
 
-// 2. Xử lý danh sách phim & Tìm kiếm
 builder.defineCatalogHandler(async ({ id, extra }) => {
     try {
         const skip = parseInt(extra.skip) || 0;
@@ -59,18 +61,20 @@ builder.defineCatalogHandler(async ({ id, extra }) => {
         if (extra.search) {
             url = `${API_BASE}/v1/api/tim-kiem?keyword=${encodeURIComponent(extra.search)}&limit=24`;
         } else {
-            url = `${API_BASE}/v1/api/danh-sach/hoat-hinh?page=${page}&country=trung-quoc&limit=24&sort_field=modified.time`;
+            // Bỏ tham số country=trung-quoc để tránh API trả về rỗng, lọc trực tiếp bằng JS bên dưới
+            url = `${API_BASE}/v1/api/danh-sach/hoat-hinh?page=${page}&limit=24`;
         }
 
+        console.log("Fetching URL:", url);
         const json = await fetchWithCache(url);
-        const items = json?.data?.items || [];
+        const items = json?.data?.items || json?.items || [];
+        console.log("Items count:", items.length);
 
         const metas = items
             .filter(item => {
-                // Nếu đang tìm kiếm thì ưu tiên lọc phim Trung Quốc hoặc hoạt hình
-                if (!extra.search) return true;
                 const countries = item.country || [];
-                return countries.some(c => c.slug === "trung-quoc") || item.type === "hoathinh";
+                const isChina = countries.some(c => c.slug === "trung-quoc" || c.name?.includes("Trung Quốc"));
+                return extra.search ? (isChina || item.type === "hoathinh") : isChina;
             })
             .map(item => ({
                 id: `dh3d:${item.slug}`,
@@ -87,7 +91,6 @@ builder.defineCatalogHandler(async ({ id, extra }) => {
     }
 });
 
-// 3. Xử lý thông tin chi tiết phim & Danh sách tập
 builder.defineMetaHandler(async ({ id }) => {
     try {
         const slug = id.replace("dh3d:", "");
@@ -97,7 +100,6 @@ builder.defineMetaHandler(async ({ id }) => {
 
         if (!movie) return { meta: null };
 
-        // Lấy danh sách tập từ server đầu tiên làm chuẩn
         const primaryServer = episodes[0]?.server_data || [];
         const videos = primaryServer.map((ep, index) => ({
             id: `dh3d:${slug}:${ep.slug}`,
@@ -126,7 +128,6 @@ builder.defineMetaHandler(async ({ id }) => {
     }
 });
 
-// 4. Xử lý lấy link phát (.m3u8) khi bấm vào tập
 builder.defineStreamHandler(async ({ id }) => {
     try {
         const [, slug, epSlug] = id.split(":");
