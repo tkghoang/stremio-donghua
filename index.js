@@ -19,7 +19,7 @@ const SOURCES = {
 
 const PAGE_LIMIT = 100;
 const cache = new Map();
-const CACHE_TTL = 20 * 1000;
+const CACHE_TTL = 15 * 1000;
 
 async function fetchWithCache(url, isText = false, bypassCache = false) {
     const now = Date.now();
@@ -91,110 +91,6 @@ function cleanEpisodeTitle(name) {
     return String(name || "").replace(/^tập\s*/i, "").trim();
 }
 
-function normalizeTitleForMatch(str) {
-    return String(str || "")
-        .toLowerCase()
-        .normalize("NFD")
-        .replace(/[\u0300-\u036f]/g, "")
-        .replace(/đ/g, "d")
-        .replace(/[^a-z0-9\u4e00-\u9fff]+/g, " ")
-        .trim();
-}
-
-// Tìm slug đúng ở nguồn khác nếu slug mặc định không khớp
-async function findMatchingSlug(sourceKey, titleCandidates) {
-    const cleanCandidates = titleCandidates
-        .map(t => (t || "").replace(/\([^)]*\)/g, "").trim())
-        .filter(Boolean);
-
-    for (const kwRaw of cleanCandidates) {
-        try {
-            const kw = encodeURIComponent(kwRaw);
-            let items = [];
-            if (sourceKey === "kkphim") {
-                const res = await fetchWithCache(`${SOURCES.kkphim.api}/v1/api/tim-kiem?keyword=${kw}&limit=10`, false, true);
-                items = res?.data?.items || [];
-            } else if (sourceKey === "ophim") {
-                const res = await fetchWithCache(`${SOURCES.ophim.api}/v1/api/tim-kiem?keyword=${kw}&limit=10`, false, true);
-                items = res?.data?.items || [];
-            } else if (sourceKey === "nguonc") {
-                const res = await fetchWithCache(`${SOURCES.nguonc.api}/films/search?keyword=${kw}`, false, true);
-                items = res?.items || [];
-            }
-
-            if (items.length > 0) {
-                const targetNorms = cleanCandidates.map(normalizeTitleForMatch).filter(Boolean);
-                const exact = items.find(it => {
-                    const n1 = normalizeTitleForMatch(it.name);
-                    const n2 = normalizeTitleForMatch(it.origin_name || it.original_name);
-                    return targetNorms.some(tn => (n1 && (n1 === tn || n1.includes(tn) || tn.includes(n1))) || (n2 && (n2 === tn || n2.includes(tn) || tn.includes(n2))));
-                });
-                return (exact || items[0])?.slug || null;
-            }
-        } catch (_) {}
-    }
-    return null;
-}
-
-// Tải chi tiết phim từ cả 3 nguồn, tự dò lại slug nếu nguồn nào trả về thiếu/rỗng
-async function fetchAllMovieDetails(slug, bypassCache = true) {
-    const [kkInit, opInit, ncInit] = await Promise.allSettled([
-        fetchWithCache(`${SOURCES.kkphim.api}/phim/${slug}`, false, bypassCache),
-        fetchWithCache(`${SOURCES.ophim.api}/phim/${slug}`, false, bypassCache),
-        fetchWithCache(`${SOURCES.nguonc.api}/film/${slug}`, false, bypassCache)
-    ]);
-
-    let kkData = kkInit.status === "fulfilled" && kkInit.value?.movie ? kkInit.value : null;
-    let opData = opInit.status === "fulfilled" && opInit.value?.movie ? opInit.value : null;
-    let ncData = ncInit.status === "fulfilled" && ncInit.value?.movie ? ncInit.value : null;
-
-    const baseMovie = kkData?.movie || opData?.movie || ncData?.movie;
-    const titleCandidates = baseMovie
-        ? [baseMovie.name, baseMovie.origin_name, baseMovie.original_name].filter(Boolean)
-        : [slug.replace(/-/g, " ")];
-
-    const fallbackTasks = [];
-    if (!kkData && titleCandidates.length > 0) {
-        fallbackTasks.push(
-            findMatchingSlug("kkphim", titleCandidates).then(foundSlug => {
-                if (foundSlug && foundSlug !== slug) {
-                    return fetchWithCache(`${SOURCES.kkphim.api}/phim/${foundSlug}`, false, bypassCache)
-                        .then(d => { if (d?.movie) kkData = d; })
-                        .catch(() => {});
-                }
-            })
-        );
-    }
-    if (!opData && titleCandidates.length > 0) {
-        fallbackTasks.push(
-            findMatchingSlug("ophim", titleCandidates).then(foundSlug => {
-                if (foundSlug && foundSlug !== slug) {
-                    return fetchWithCache(`${SOURCES.ophim.api}/phim/${foundSlug}`, false, bypassCache)
-                        .then(d => { if (d?.movie) opData = d; })
-                        .catch(() => {});
-                }
-            })
-        );
-    }
-    if (!ncData && titleCandidates.length > 0) {
-        fallbackTasks.push(
-            findMatchingSlug("nguonc", titleCandidates).then(foundSlug => {
-                if (foundSlug && foundSlug !== slug) {
-                    return fetchWithCache(`${SOURCES.nguonc.api}/film/${foundSlug}`, false, bypassCache)
-                        .then(d => { if (d?.movie) ncData = d; })
-                        .catch(() => {});
-                }
-            })
-        );
-    }
-
-    if (fallbackTasks.length > 0) {
-        await Promise.allSettled(fallbackTasks);
-    }
-
-    return { kkData, opData, ncData };
-}
-
 function extractAllEpisodesFromSource(data, isNguonC = false) {
     if (!data) return [];
     const rawList = [];
@@ -240,14 +136,19 @@ function mergeEpisodesFromAllSources(kkData, opData, ncData) {
     allRaw.forEach((ep, idx) => {
         const cleanedName = cleanEpisodeTitle(ep.name) || String(ep.slug || idx + 1);
         const epNum = extractEpisodeNumber(cleanedName) ?? extractEpisodeNumber(ep.slug);
+        const safeSlug = String(ep.slug || (!Number.isNaN(epNum) ? epNum : cleanedName))
+            .replace(/[^a-zA-Z0-9_-]+/g, "-")
+            .replace(/^-+|-+$/g, "") || `ep-${idx + 1}`;
+
         const key = !Number.isNaN(epNum)
             ? `num:${epNum}`
-            : `raw:${cleanedName.toLowerCase()}|${String(ep.slug || "").toLowerCase()}`;
+            : `raw:${cleanedName.toLowerCase()}|${safeSlug.toLowerCase()}`;
 
         if (!epMap.has(key)) {
             epMap.set(key, {
                 name: cleanedName,
-                slug: ep.slug || (!Number.isNaN(epNum) ? String(epNum) : cleanedName),
+                slug: safeSlug,
+                rawSlug: ep.slug || "",
                 num: epNum,
                 order: idx
             });
@@ -273,10 +174,10 @@ function mergeEpisodesFromAllSources(kkData, opData, ncData) {
 }
 
 async function searchNyaaTorrents(originName, epNum) {
-    if (!originName || !epNum) return [];
+    if (!originName || !epNum || Number.isNaN(parseFloat(epNum))) return [];
     try {
         const cleanTitle = originName.replace(/\([^)]*\)/g, "").trim();
-        const paddedEp = String(epNum).padStart(2, "0");
+        const paddedEp = String(parseInt(epNum, 10)).padStart(2, "0");
         const query = `${cleanTitle} ${paddedEp}`;
         const rssUrl = `https://nyaa.si/?page=rss&q=${encodeURIComponent(query)}&c=1_0&f=0`;
 
@@ -299,7 +200,7 @@ async function searchNyaaTorrents(originName, epNum) {
 
             if (seeders <= 0) continue;
 
-            const epRegex = new RegExp(`(?:^|[\\s\\[\\-_E])0*${epNum}(?:v\\d)?(?:[\\s\\]\\-_\\.]|$)`, "i");
+            const epRegex = new RegExp(`(?:^|[\\s\\[\\-_E])0*${parseInt(epNum, 10)}(?:v\\d)?(?:[\\s\\]\\-_\\.]|$)`, "i");
             if (!epRegex.test(title)) continue;
 
             const is4K = /2160p|4k/i.test(title);
@@ -324,7 +225,7 @@ async function searchNyaaTorrents(originName, epNum) {
 
 const manifest = {
     id: "community.donghua3d.vn",
-    version: "3.0.8",
+    version: "3.0.9",
     name: "Hoạt Hình 3D Trung Quốc (4K Torrent + Vietsub)",
     description: "Gộp Nyaa.si (4K/1080p gốc) + NguonC + OPhim + KKPhim",
     resources: ["catalog", "meta", "stream"],
@@ -463,11 +364,19 @@ builder.defineCatalogHandler(async ({ id, extra }) => {
     }
 });
 
-// 2. CHI TIẾT PHIM: GỘP TẬP ĐA NGUỒN + TỰ DÒ SLUG + TẬP MỚI NHẤT NẰM TRÊN ĐẦU
+// 2. CHI TIẾT PHIM: GỘP TẬP TỪ CẢ 3 NGUỒN & TẬP MỚI NHẤT NẰM TRÊN ĐẦU
 builder.defineMetaHandler(async ({ id }) => {
     try {
         const slug = id.replace("dh3d:", "");
-        const { kkData, opData, ncData } = await fetchAllMovieDetails(slug, true);
+        const [kkRes, opRes, ncRes] = await Promise.allSettled([
+            fetchWithCache(`${SOURCES.kkphim.api}/phim/${slug}`, false, true),
+            fetchWithCache(`${SOURCES.ophim.api}/phim/${slug}`, false, true),
+            fetchWithCache(`${SOURCES.nguonc.api}/film/${slug}`, false, true)
+        ]);
+
+        const kkData = kkRes.status === "fulfilled" && kkRes.value?.movie ? kkRes.value : null;
+        const opData = opRes.status === "fulfilled" && opRes.value?.movie ? opRes.value : null;
+        const ncData = ncRes.status === "fulfilled" && ncRes.value?.movie ? ncRes.value : null;
 
         const movie = kkData?.movie || opData?.movie || ncData?.movie;
         if (!movie) return { meta: null };
@@ -510,7 +419,15 @@ builder.defineStreamHandler(async ({ id }) => {
         const [, slug, epSlug] = id.split(":");
         const targetEpNum = normalizeEp(epSlug);
 
-        const { kkData: kkVal, opData: opVal, ncData: ncVal } = await fetchAllMovieDetails(slug, true);
+        const [kkRes, opRes, ncRes] = await Promise.allSettled([
+            fetchWithCache(`${SOURCES.kkphim.api}/phim/${slug}`, false, true),
+            fetchWithCache(`${SOURCES.ophim.api}/phim/${slug}`, false, true),
+            fetchWithCache(`${SOURCES.nguonc.api}/film/${slug}`, false, true)
+        ]);
+
+        const kkVal = kkRes.status === "fulfilled" ? kkRes.value : null;
+        const opVal = opRes.status === "fulfilled" ? opRes.value : null;
+        const ncVal = ncRes.status === "fulfilled" ? ncRes.value : null;
 
         const originName =
             kkVal?.movie?.origin_name ||
@@ -521,11 +438,14 @@ builder.defineStreamHandler(async ({ id }) => {
         const nyaaStreams = await searchNyaaTorrents(originName, targetEpNum);
         const streams = [...nyaaStreams];
 
+        const matchesEpisode = (ep) => {
+            const epNorm = normalizeEp(ep?.name || ep?.slug);
+            return ep?.slug === epSlug || (targetEpNum && epNorm === targetEpNum);
+        };
+
         if (ncVal?.movie?.episodes) {
             for (const server of ncVal.movie.episodes) {
-                const found = (server.items || []).find(
-                    ep => ep.slug === epSlug || normalizeEp(ep.name) === targetEpNum
-                );
+                const found = (server.items || []).find(matchesEpisode);
                 if (found?.m3u8) {
                     const epLabel = cleanEpisodeTitle(found.name) || targetEpNum;
                     streams.push({
@@ -539,9 +459,7 @@ builder.defineStreamHandler(async ({ id }) => {
 
         if (opVal?.episodes) {
             for (const server of opVal.episodes) {
-                const found = (server.server_data || []).find(
-                    ep => ep.slug === epSlug || normalizeEp(ep.name) === targetEpNum
-                );
+                const found = (server.server_data || []).find(matchesEpisode);
                 if (found?.link_m3u8) {
                     const epLabel = cleanEpisodeTitle(found.name) || targetEpNum;
                     streams.push({
@@ -555,9 +473,7 @@ builder.defineStreamHandler(async ({ id }) => {
 
         if (kkVal?.episodes) {
             for (const server of kkVal.episodes) {
-                const found = (server.server_data || []).find(
-                    ep => ep.slug === epSlug || normalizeEp(ep.name) === targetEpNum
-                );
+                const found = (server.server_data || []).find(matchesEpisode);
                 if (found?.link_m3u8) {
                     const epLabel = cleanEpisodeTitle(found.name) || targetEpNum;
                     streams.push({
