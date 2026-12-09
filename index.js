@@ -17,20 +17,20 @@ const SOURCES = {
     }
 };
 
-const PAGE_LIMIT = 100;
+const PAGE_LIMIT = 60;
 const cache = new Map();
 const CACHE_TTL = 15 * 1000;
 
-async function fetchWithCache(url, isText = false, bypassCache = false) {
+async function fetchJsonOrText(url, isText = false, bypassCache = false) {
     const now = Date.now();
-    const cacheKey = `${isText ? "TXT:" : "JSON:"}${url}`;
-    if (!bypassCache && cache.has(cacheKey)) {
-        const cached = cache.get(cacheKey);
-        if (now - cached.time < CACHE_TTL) return cached.data;
+    const key = `${isText ? "TXT:" : "JSON:"}${url}`;
+    if (!bypassCache && cache.has(key)) {
+        const hit = cache.get(key);
+        if (now - hit.time < CACHE_TTL) return hit.data;
     }
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 12000);
+    const timer = setTimeout(() => controller.abort(), 12000);
 
     try {
         const res = await fetch(url, {
@@ -40,13 +40,15 @@ async function fetchWithCache(url, isText = false, bypassCache = false) {
                 "Accept": isText ? "application/rss+xml, text/xml, */*" : "application/json"
             }
         });
-        clearTimeout(timeout);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        clearTimeout(timer);
+        if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+        }
         const data = isText ? await res.text() : await res.json();
-        cache.set(cacheKey, { time: now, data });
+        cache.set(key, { time: now, data });
         return data;
     } catch (err) {
-        clearTimeout(timeout);
+        clearTimeout(timer);
         throw err;
     }
 }
@@ -63,25 +65,26 @@ function extractGenres(category) {
         return category.map(c => (typeof c === "string" ? c : c?.name)).filter(Boolean);
     }
     if (typeof category === "object") {
-        const genres = [];
-        for (const key of Object.keys(category)) {
-            const grp = category[key];
+        const list = [];
+        for (const k of Object.keys(category)) {
+            const grp = category[k];
             if (grp?.group?.name === "Thể loại" && Array.isArray(grp?.list)) {
                 for (const item of grp.list) {
-                    if (item?.name) genres.push(item.name);
+                    if (item?.name) list.push(item.name);
                 }
             }
         }
-        return genres;
+        return list;
     }
     return [];
 }
 
 function isChineseDonghua(item) {
-    const countries = item.country || [];
-    if (Array.isArray(countries) && countries.some(c =>
-        c.slug === "trung-quoc" ||
-        (c.name && c.name.toLowerCase().includes("trung quốc"))
+    if (!item || typeof item !== "object") return false;
+    const countries = Array.isArray(item.country) ? item.country : [];
+    if (countries.some(c =>
+        c?.slug === "trung-quoc" ||
+        (typeof c?.name === "string" && c.name.toLowerCase().includes("trung quốc"))
     )) {
         return true;
     }
@@ -89,8 +92,15 @@ function isChineseDonghua(item) {
     return /[\u4e00-\u9fff]/.test(text);
 }
 
+function cleanEpisodeTitle(name) {
+    return String(name || "")
+        .replace(/^tập\s*/i, "")
+        .replace(/^tap-\s*/i, "")
+        .trim();
+}
+
 function extractEpisodeNumber(val) {
-    if (!val) return NaN;
+    if (val === undefined || val === null) return NaN;
     const str = String(val)
         .replace(/^tập\s*/i, "")
         .replace(/^tap-\s*/i, "")
@@ -100,117 +110,245 @@ function extractEpisodeNumber(val) {
     return match ? parseFloat(match[1]) : NaN;
 }
 
-function normalizeEp(val) {
-    if (!val) return "";
+function normalizeEpKey(val) {
     const num = extractEpisodeNumber(val);
-    if (!Number.isNaN(num)) return String(num);
-    return String(val).toLowerCase().replace(/^tap-|^tập\s*/i, "").trim();
+    if (!Number.isNaN(num)) return `num:${num}`;
+    const cleaned = String(val || "")
+        .toLowerCase()
+        .replace(/^tập\s*|^tap-\s*/i, "")
+        .trim();
+    return cleaned ? `txt:${cleaned}` : "";
 }
 
-function cleanEpisodeTitle(name) {
-    return String(name || "").replace(/^tập\s*/i, "").trim();
+function normalizeTitle(str) {
+    return String(str || "")
+        .toLowerCase()
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/đ/g, "d")
+        .replace(/[^a-z0-9\u4e00-\u9fff]+/g, " ")
+        .trim();
 }
 
-function getNguonCMovie(data) {
-    if (!data) return null;
-    if (data.status && data.status !== "success" && !data.movie) return null;
-    return data?.movie || data?.data?.movie || data?.film || null;
+function getMovieObj(data) {
+    if (!data || typeof data !== "object") return null;
+    if (data.status && data.status !== "success" && !data.movie && !data.data) return null;
+    return data.movie || data.data?.item || data.data?.movie || data.film || null;
 }
 
-function getNguonCServers(data) {
-    const movie = getNguonCMovie(data);
-    const servers = movie?.episodes || data?.episodes || data?.data?.episodes || [];
-    return Array.isArray(servers) ? servers : [];
+function getServersList(data) {
+    if (!data || typeof data !== "object") return [];
+    const movie = getMovieObj(data);
+    const raw = movie?.episodes || data.episodes || data.data?.episodes || [];
+    return Array.isArray(raw) ? raw : [];
 }
 
-function getStandardMovie(data) {
-    if (!data) return null;
-    return data?.movie || data?.data?.item || data?.data?.movie || null;
-}
-
-function getStandardServers(data) {
-    const servers = data?.episodes || data?.data?.episodes || data?.movie?.episodes || [];
-    return Array.isArray(servers) ? servers : [];
-}
-
-function extractAllEpisodesFromSource(data, isNguonC = false) {
-    if (!data) return [];
-    const rawList = [];
-    const servers = isNguonC ? getNguonCServers(data) : getStandardServers(data);
-
-    for (const server of servers) {
-        const list = server.items || server.server_data || [];
-        if (!Array.isArray(list)) continue;
-        for (const ep of list) {
-            if (ep?.slug || ep?.name || ep?.m3u8 || ep?.link_m3u8) {
-                rawList.push({
-                    name: ep.name,
-                    slug: ep.slug || normalizeEp(ep.name)
+function extractRawEpisodes(data) {
+    const servers = getServersList(data);
+    const out = [];
+    for (const srv of servers) {
+        const items = srv?.items || srv?.server_data || [];
+        if (!Array.isArray(items)) continue;
+        for (const ep of items) {
+            if (!ep || typeof ep !== "object") continue;
+            const streamUrl = ep.m3u8 || ep.link_m3u8 || ep.url || ep.link_embed || ep.embed || "";
+            if (ep.name || ep.slug || streamUrl) {
+                out.push({
+                    name: ep.name || ep.slug || "",
+                    slug: ep.slug || "",
+                    streamUrl
                 });
             }
         }
     }
-
-    return rawList;
+    return out;
 }
 
-function mergeEpisodesFromAllSources(kkData, opData, ncData) {
-    const allRaw = [
-        ...extractAllEpisodesFromSource(kkData, false),
-        ...extractAllEpisodesFromSource(opData, false),
-        ...extractAllEpisodesFromSource(ncData, true)
-    ];
+function getHighestEpisodeNum(data) {
+    const eps = extractRawEpisodes(data);
+    let maxNum = -1;
+    for (const ep of eps) {
+        const n = extractEpisodeNumber(ep.name) ?? extractEpisodeNumber(ep.slug);
+        if (!Number.isNaN(n) && n > maxNum) maxNum = n;
+    }
+    return maxNum;
+}
 
-    const epMap = new Map();
+async function searchSourceSlug(sourceKey, candidates) {
+    const cleanList = candidates
+        .map(c => String(c || "").replace(/\([^)]*\)/g, "").trim())
+        .filter(Boolean);
 
-    allRaw.forEach((ep, idx) => {
-        const cleanedName = cleanEpisodeTitle(ep.name) || String(ep.slug || idx + 1);
-        const epNum = extractEpisodeNumber(cleanedName) ?? extractEpisodeNumber(ep.slug);
-        const safeSlug = String(ep.slug || (!Number.isNaN(epNum) ? epNum : cleanedName))
+    for (const kwRaw of cleanList) {
+        try {
+            const kw = encodeURIComponent(kwRaw);
+            let items = [];
+            if (sourceKey === "kkphim") {
+                const res = await fetchJsonOrText(`${SOURCES.kkphim.api}/v1/api/tim-kiem?keyword=${kw}&limit=15`, false, true);
+                items = res?.data?.items || [];
+            } else if (sourceKey === "ophim") {
+                const res = await fetchJsonOrText(`${SOURCES.ophim.api}/v1/api/tim-kiem?keyword=${kw}&limit=15`, false, true);
+                items = res?.data?.items || [];
+            } else if (sourceKey === "nguonc") {
+                const res = await fetchJsonOrText(`${SOURCES.nguonc.api}/films/search?keyword=${kw}`, false, true);
+                items = res?.items || res?.data?.items || [];
+            }
+
+            if (Array.isArray(items) && items.length > 0) {
+                const targetNorms = cleanList.map(normalizeTitle).filter(Boolean);
+                const matched = items.find(it => {
+                    const n1 = normalizeTitle(it?.name);
+                    const n2 = normalizeTitle(it?.origin_name || it?.original_name);
+                    return targetNorms.some(tn =>
+                        (n1 && (n1 === tn || n1.includes(tn) || tn.includes(n1))) ||
+                        (n2 && (n2 === tn || n2.includes(tn) || tn.includes(n2)))
+                    );
+                });
+                const chosen = matched || items[0];
+                if (chosen?.slug) return chosen.slug;
+            }
+        } catch (_) {}
+    }
+    return null;
+}
+
+async function loadAllSourcesForSlug(slug) {
+    const [kkDirect, opDirect, ncDirect] = await Promise.allSettled([
+        fetchJsonOrText(`${SOURCES.kkphim.api}/phim/${slug}`, false, true),
+        fetchJsonOrText(`${SOURCES.ophim.api}/phim/${slug}`, false, true),
+        fetchJsonOrText(`${SOURCES.nguonc.api}/film/${slug}`, false, true)
+    ]);
+
+    let kkData = kkDirect.status === "fulfilled" && getMovieObj(kkDirect.value) ? kkDirect.value : null;
+    let opData = opDirect.status === "fulfilled" && getMovieObj(opDirect.value) ? opDirect.value : null;
+    let ncData = ncDirect.status === "fulfilled" && getMovieObj(ncDirect.value) ? ncDirect.value : null;
+
+    const baseMovie = getMovieObj(kkData) || getMovieObj(opData) || getMovieObj(ncData);
+    const candidates = baseMovie
+        ? [baseMovie.name, baseMovie.origin_name, baseMovie.original_name].filter(Boolean)
+        : [slug.replace(/-/g, " ")];
+
+    // Luôn thử dò slug ở nguồn nào chưa có dữ liệu hoặc có số tập thấp hơn rõ rệt
+    const maxCurrent = Math.max(
+        getHighestEpisodeNum(kkData),
+        getHighestEpisodeNum(opData),
+        getHighestEpisodeNum(ncData)
+    );
+
+    const extraChecks = [];
+
+    if (!kkData || (maxCurrent > 0 && getHighestEpisodeNum(kkData) < maxCurrent)) {
+        extraChecks.push(
+            searchSourceSlug("kkphim", candidates).then(async found => {
+                if (found && found !== slug) {
+                    const alt = await fetchJsonOrText(`${SOURCES.kkphim.api}/phim/${found}`, false, true).catch(() => null);
+                    if (getMovieObj(alt) && getHighestEpisodeNum(alt) >= getHighestEpisodeNum(kkData)) {
+                        kkData = alt;
+                    }
+                }
+            })
+        );
+    }
+
+    if (!opData || (maxCurrent > 0 && getHighestEpisodeNum(opData) < maxCurrent)) {
+        extraChecks.push(
+            searchSourceSlug("ophim", candidates).then(async found => {
+                if (found && found !== slug) {
+                    const alt = await fetchJsonOrText(`${SOURCES.ophim.api}/phim/${found}`, false, true).catch(() => null);
+                    if (getMovieObj(alt) && getHighestEpisodeNum(alt) >= getHighestEpisodeNum(opData)) {
+                        opData = alt;
+                    }
+                }
+            })
+        );
+    }
+
+    if (!ncData || (maxCurrent > 0 && getHighestEpisodeNum(ncData) < maxCurrent)) {
+        extraChecks.push(
+            searchSourceSlug("nguonc", candidates).then(async found => {
+                if (found && found !== slug) {
+                    const alt = await fetchJsonOrText(`${SOURCES.nguonc.api}/film/${found}`, false, true).catch(() => null);
+                    if (getMovieObj(alt) && getHighestEpisodeNum(alt) >= getHighestEpisodeNum(ncData)) {
+                        ncData = alt;
+                    }
+                }
+            })
+        );
+    }
+
+    if (extraChecks.length > 0) {
+        await Promise.allSettled(extraChecks);
+    }
+
+    return { kkData, opData, ncData };
+}
+
+function mergeEpisodesDescending(kkData, opData, ncData) {
+    // Đưa nguồn có tập cao nhất lên trước khi gộp để ưu tiên tên/slug chuẩn nhất
+    const sources = [
+        { key: "kk", data: kkData, max: getHighestEpisodeNum(kkData) },
+        { key: "op", data: opData, max: getHighestEpisodeNum(opData) },
+        { key: "nc", data: ncData, max: getHighestEpisodeNum(ncData) }
+    ].sort((a, b) => b.max - a.max);
+
+    const combined = [];
+    for (const s of sources) {
+        combined.push(...extractRawEpisodes(s.data));
+    }
+
+    const map = new Map();
+
+    combined.forEach((ep, idx) => {
+        const displayName = cleanEpisodeTitle(ep.name) || cleanEpisodeTitle(ep.slug) || `Tập ${idx + 1}`;
+        const epNum = extractEpisodeNumber(displayName) ?? extractEpisodeNumber(ep.slug);
+        const safeSlug = String(ep.slug || (!Number.isNaN(epNum) ? epNum : displayName))
             .replace(/[^a-zA-Z0-9_-]+/g, "-")
             .replace(/^-+|-+$/g, "") || `ep-${idx + 1}`;
 
         const key = !Number.isNaN(epNum)
             ? `num:${epNum}`
-            : `raw:${cleanedName.toLowerCase()}|${safeSlug.toLowerCase()}`;
+            : `txt:${displayName.toLowerCase()}|${safeSlug.toLowerCase()}`;
 
-        if (!epMap.has(key)) {
-            epMap.set(key, {
-                name: cleanedName,
+        if (!map.has(key)) {
+            map.set(key, {
+                name: displayName,
                 slug: safeSlug,
                 num: epNum,
-                order: idx
+                idx
             });
         }
     });
 
-    const merged = Array.from(epMap.values());
+    const list = Array.from(map.values());
 
-    merged.sort((a, b) => {
-        const aHasNum = !Number.isNaN(a.num);
-        const bHasNum = !Number.isNaN(b.num);
-
-        if (aHasNum && bHasNum) {
+    // Sắp xếp giảm dần để tập mới nhất / số tập lớn nhất nằm trên cùng
+    list.sort((a, b) => {
+        const aNum = !Number.isNaN(a.num);
+        const bNum = !Number.isNaN(b.num);
+        if (aNum && bNum) {
             if (b.num !== a.num) return b.num - a.num;
-            return a.order - b.order;
+            return a.idx - b.idx;
         }
-        if (!aHasNum && bHasNum) return -1;
-        if (aHasNum && !bHasNum) return 1;
-        return a.order - b.order;
+        if (!aNum && bNum) return -1;
+        if (aNum && !bNum) return 1;
+        return a.idx - b.idx;
     });
 
-    return merged;
+    return list;
 }
 
 async function searchNyaaTorrents(originName, epNum) {
-    if (!originName || !epNum || Number.isNaN(parseFloat(epNum))) return [];
+    if (!originName || epNum === undefined || epNum === null || Number.isNaN(parseFloat(epNum))) {
+        return [];
+    }
     try {
-        const cleanTitle = originName.replace(/\([^)]*\)/g, "").trim();
-        const paddedEp = String(parseInt(epNum, 10)).padStart(2, "0");
+        const numInt = parseInt(epNum, 10);
+        const cleanTitle = String(originName).replace(/\([^)]*\)/g, "").trim();
+        const paddedEp = String(numInt).padStart(2, "0");
         const query = `${cleanTitle} ${paddedEp}`;
         const rssUrl = `https://nyaa.si/?page=rss&q=${encodeURIComponent(query)}&c=1_0&f=0`;
 
-        const xml = await fetchWithCache(rssUrl, true);
+        const xml = await fetchJsonOrText(rssUrl, true, false);
         const itemBlocks = xml.match(/<item>[\s\S]*?<\/item>/g) || [];
         const results = [];
 
@@ -229,7 +367,7 @@ async function searchNyaaTorrents(originName, epNum) {
 
             if (seeders <= 0) continue;
 
-            const epRegex = new RegExp(`(?:^|[\\s\\[\\-_E])0*${parseInt(epNum, 10)}(?:v\\d)?(?:[\\s\\]\\-_\\.]|$)`, "i");
+            const epRegex = new RegExp(`(?:^|[\\s\\[\\-_E])0*${numInt}(?:v\\d)?(?:[\\s\\]\\-_\\.]|$)`, "i");
             if (!epRegex.test(title)) continue;
 
             const is4K = /2160p|4k/i.test(title);
@@ -238,23 +376,22 @@ async function searchNyaaTorrents(originName, epNum) {
             results.push({
                 name: `Nyaa ${qualityTag}`,
                 title: `🧲 ${title}\n👤 Seeders: ${seeders} | 📦 ${size}`,
-                infoHash: infoHash,
-                seeders: seeders,
-                is4K: is4K
+                infoHash,
+                seeders,
+                is4K
             });
         }
 
         results.sort((a, b) => (b.is4K - a.is4K) || (b.seeders - a.seeders));
         return results.slice(0, 6).map(({ name, title, infoHash }) => ({ name, title, infoHash }));
-    } catch (err) {
-        console.error("Nyaa Error:", err.message);
+    } catch (_) {
         return [];
     }
 }
 
 const manifest = {
     id: "community.donghua3d.vn",
-    version: "3.1.1",
+    version: "3.2.0",
     name: "Hoạt Hình 3D Trung Quốc (4K Torrent + Vietsub)",
     description: "Gộp Nyaa.si (4K/1080p gốc) + NguonC + OPhim + KKPhim",
     resources: ["catalog", "meta", "stream"],
@@ -287,27 +424,35 @@ const manifest = {
 
 const builder = new addonBuilder(manifest);
 
-// 1. DANH MỤC & TÌM KIẾM
+// 1. DANH MỤC & TÌM KIẾM (BẮT LỖI RIÊNG TỪNG NGUỒN ĐỂ TRÁNH HTTP 400 LÀM VỠ DANH MỤC)
 builder.defineCatalogHandler(async ({ id, extra }) => {
     try {
-        const skip = parseInt(extra.skip) || 0;
+        const skip = parseInt(extra?.skip, 10) || 0;
         const page = Math.floor(skip / PAGE_LIMIT) + 1;
 
-        if (extra.search) {
+        const safeFetch = async (url, bypass = false) => {
+            try {
+                return await fetchJsonOrText(url, false, bypass);
+            } catch (_) {
+                return null;
+            }
+        };
+
+        if (extra?.search) {
             const kw = encodeURIComponent(extra.search);
-            const [kkRes, opRes, ncRes] = await Promise.allSettled([
-                fetchWithCache(`${SOURCES.kkphim.api}/v1/api/tim-kiem?keyword=${kw}&limit=60`),
-                fetchWithCache(`${SOURCES.ophim.api}/v1/api/tim-kiem?keyword=${kw}&limit=60`),
-                fetchWithCache(`${SOURCES.nguonc.api}/films/search?keyword=${kw}`)
+            const [kkJson, opJson, ncJson] = await Promise.all([
+                safeFetch(`${SOURCES.kkphim.api}/v1/api/tim-kiem?keyword=${kw}&limit=60`, true),
+                safeFetch(`${SOURCES.ophim.api}/v1/api/tim-kiem?keyword=${kw}&limit=60`, true),
+                safeFetch(`${SOURCES.nguonc.api}/films/search?keyword=${kw}`, true)
             ]);
 
             const mergedMap = new Map();
-            const addItems = (items, imgBase, sourceTag, isNguonC = false) => {
+            const collect = (items, imgBase, tag, forceChina = false) => {
                 if (!Array.isArray(items)) return;
                 for (const item of items) {
                     if (!item?.slug || mergedMap.has(item.slug)) continue;
-                    const isChina = isNguonC ? true : (isChineseDonghua(item) || item.type === "hoathinh");
-                    if (!isChina) continue;
+                    const ok = forceChina || isChineseDonghua(item) || item.type === "hoathinh";
+                    if (!ok) continue;
 
                     const epText = item.episode_current || item.current_episode || "";
                     const origText = item.origin_name || item.original_name || "";
@@ -316,21 +461,23 @@ builder.defineCatalogHandler(async ({ id, extra }) => {
                         type: "series",
                         name: item.name,
                         poster: formatPoster(item.poster_url || item.thumb_url, imgBase),
-                        description: `[${sourceTag}] ${origText}${epText ? ` - ${epText}` : ""}`
+                        description: `[${tag}] ${origText}${epText ? ` - ${epText}` : ""}`
                     });
                 }
             };
 
-            if (ncRes.status === "fulfilled") addItems(ncRes.value?.items || [], "", "NguonC", true);
-            if (opRes.status === "fulfilled") addItems(opRes.value?.data?.items || [], SOURCES.ophim.img, "OPhim");
-            if (kkRes.status === "fulfilled") addItems(kkRes.value?.data?.items || [], SOURCES.kkphim.img, "KKPhim");
+            collect(ncJson?.items || ncJson?.data?.items || [], "", "NguonC", true);
+            collect(opJson?.data?.items || [], SOURCES.ophim.img, "OPhim", false);
+            collect(kkJson?.data?.items || [], SOURCES.kkphim.img, "KKPhim", false);
 
             return { metas: Array.from(mergedMap.values()), cacheMaxAge: 0 };
         }
 
         if (id === "donghua-ophim") {
-            const json = await fetchWithCache(`${SOURCES.ophim.api}/v1/api/danh-sach/hoat-hinh?page=${page}&country=trung-quoc&limit=${PAGE_LIMIT}`);
-            const items = json?.data?.items || [];
+            const opJson =
+                (await safeFetch(`${SOURCES.ophim.api}/v1/api/danh-sach/hoat-hinh?page=${page}&country=trung-quoc&limit=${PAGE_LIMIT}`)) ||
+                (await safeFetch(`${SOURCES.ophim.api}/v1/api/danh-sach/hoat-hinh?page=${page}`));
+            const items = Array.isArray(opJson?.data?.items) ? opJson.data.items : [];
             return {
                 metas: items.map(item => ({
                     id: `dh3d:${item.slug}`,
@@ -344,8 +491,8 @@ builder.defineCatalogHandler(async ({ id, extra }) => {
         }
 
         if (id === "donghua-nguonc") {
-            const json = await fetchWithCache(`${SOURCES.nguonc.api}/films/danh-sach/hoat-hinh?page=${page}`);
-            const items = json?.items || [];
+            const ncJson = await safeFetch(`${SOURCES.nguonc.api}/films/danh-sach/hoat-hinh?page=${page}`);
+            const items = Array.isArray(ncJson?.items) ? ncJson.items : [];
             return {
                 metas: items.map(item => ({
                     id: `dh3d:${item.slug}`,
@@ -358,19 +505,19 @@ builder.defineCatalogHandler(async ({ id, extra }) => {
             };
         }
 
-        const [ncRes, opRes, kkRes] = await Promise.allSettled([
-            fetchWithCache(`${SOURCES.nguonc.api}/films/danh-sach/hoat-hinh?page=${page}`),
-            fetchWithCache(`${SOURCES.ophim.api}/v1/api/danh-sach/hoat-hinh?page=${page}&country=trung-quoc&limit=${PAGE_LIMIT}`),
-            fetchWithCache(`${SOURCES.kkphim.api}/v1/api/danh-sach/hoat-hinh?page=${page}&country=trung-quoc&limit=${PAGE_LIMIT}`)
+        const [ncJson, opJson, kkJson] = await Promise.all([
+            safeFetch(`${SOURCES.nguonc.api}/films/danh-sach/hoat-hinh?page=${page}`),
+            safeFetch(`${SOURCES.ophim.api}/v1/api/danh-sach/hoat-hinh?page=${page}&country=trung-quoc&limit=${PAGE_LIMIT}`),
+            safeFetch(`${SOURCES.kkphim.api}/v1/api/danh-sach/hoat-hinh?page=${page}&country=trung-quoc&limit=${PAGE_LIMIT}`)
         ]);
 
         const mergedCatalog = new Map();
-        const pushMerged = (items, imgBase, sourceTag, isNguonC = false) => {
+        const pushList = (items, imgBase, tag, forceChina = false) => {
             if (!Array.isArray(items)) return;
             for (const item of items) {
                 if (!item?.slug || mergedCatalog.has(item.slug)) continue;
-                const isChina = isNguonC ? true : (isChineseDonghua(item) || item.type === "hoathinh");
-                if (!isChina) continue;
+                const ok = forceChina || isChineseDonghua(item) || item.type === "hoathinh";
+                if (!ok) continue;
 
                 const epText = item.episode_current || item.current_episode || "";
                 const origText = item.origin_name || item.original_name || "";
@@ -379,41 +526,33 @@ builder.defineCatalogHandler(async ({ id, extra }) => {
                     type: "series",
                     name: item.name,
                     poster: formatPoster(item.poster_url || item.thumb_url, imgBase),
-                    description: `[${sourceTag}] ${origText}${epText ? ` - ${epText}` : ""}`
+                    description: `[${tag}] ${origText}${epText ? ` - ${epText}` : ""}`
                 });
             }
         };
 
-        if (ncRes.status === "fulfilled") pushMerged(ncRes.value?.items || [], "", "NguonC", true);
-        if (opRes.status === "fulfilled") pushMerged(opRes.value?.data?.items || [], SOURCES.ophim.img, "OPhim");
-        if (kkRes.status === "fulfilled") pushMerged(kkRes.value?.data?.items || [], SOURCES.kkphim.img, "KKPhim");
+        pushList(ncJson?.items || [], "", "NguonC", true);
+        pushList(opJson?.data?.items || [], SOURCES.ophim.img, "OPhim", false);
+        pushList(kkJson?.data?.items || [], SOURCES.kkphim.img, "KKPhim", false);
 
         return { metas: Array.from(mergedCatalog.values()), cacheMaxAge: 0 };
     } catch (err) {
         console.error("Catalog Error:", err.message);
-        return { metas: [] };
+        return { metas: [], cacheMaxAge: 0 };
     }
 });
 
-// 2. CHI TIẾT PHIM
+// 2. CHI TIẾT PHIM: GỘP TẬP ĐA NGUỒN, TỰ DÒ SLUG, ĐƯA TẬP MỚI NHẤT LÊN ĐẦU
 builder.defineMetaHandler(async ({ id }) => {
     try {
-        const slug = id.replace("dh3d:", "");
-        const [kkRes, opRes, ncRes] = await Promise.allSettled([
-            fetchWithCache(`${SOURCES.kkphim.api}/phim/${slug}`, false, true),
-            fetchWithCache(`${SOURCES.ophim.api}/phim/${slug}`, false, true),
-            fetchWithCache(`${SOURCES.nguonc.api}/film/${slug}`, false, true)
-        ]);
+        const slug = String(id || "").replace(/^dh3d:/, "");
+        const { kkData, opData, ncData } = await loadAllSourcesForSlug(slug);
 
-        const kkData = kkRes.status === "fulfilled" && getStandardMovie(kkRes.value) ? kkRes.value : null;
-        const opData = opRes.status === "fulfilled" && getStandardMovie(opRes.value) ? opRes.value : null;
-        const ncData = ncRes.status === "fulfilled" && getNguonCMovie(ncRes.value) ? ncRes.value : null;
-
-        const movie = getStandardMovie(kkData) || getStandardMovie(opData) || getNguonCMovie(ncData);
-        if (!movie) return { meta: null };
+        const movie = getMovieObj(kkData) || getMovieObj(opData) || getMovieObj(ncData);
+        if (!movie) return { meta: null, cacheMaxAge: 0 };
 
         const imgBase = kkData ? SOURCES.kkphim.img : (opData ? SOURCES.ophim.img : "");
-        const mergedEpisodes = mergeEpisodesFromAllSources(kkData, opData, ncData);
+        const mergedEpisodes = mergeEpisodesDescending(kkData, opData, ncData);
 
         const videos = mergedEpisodes.map((ep, index) => ({
             id: `dh3d:${slug}:${ep.slug}`,
@@ -428,9 +567,9 @@ builder.defineMetaHandler(async ({ id }) => {
                 id,
                 type: "series",
                 name: movie.name,
-                poster: formatPoster(movie.poster_url, imgBase),
+                poster: formatPoster(movie.poster_url || movie.thumb_url, imgBase),
                 background: formatPoster(movie.thumb_url || movie.poster_url, imgBase),
-                description: (movie.content || movie.description || "").replace(/<[^>]*>?/gm, ""),
+                description: String(movie.content || movie.description || "").replace(/<[^>]*>?/gm, ""),
                 releaseInfo: `${movie.year || ""}`,
                 genres: extractGenres(movie.category),
                 videos
@@ -439,87 +578,71 @@ builder.defineMetaHandler(async ({ id }) => {
         };
     } catch (err) {
         console.error("Meta Error:", err.message);
-        return { meta: null };
+        return { meta: null, cacheMaxAge: 0 };
     }
 });
 
 // 3. GỘP STREAM: NYAA TORRENT (4K/1080p) -> NGUONC -> OPHIM -> KKPHIM
 builder.defineStreamHandler(async ({ id }) => {
     try {
-        const [, slug, epSlug] = id.split(":");
-        const targetEpNum = normalizeEp(epSlug);
+        const parts = String(id || "").split(":");
+        const slug = parts[1] || "";
+        const epSlug = parts.slice(2).join(":");
 
-        const [kkRes, opRes, ncRes] = await Promise.allSettled([
-            fetchWithCache(`${SOURCES.kkphim.api}/phim/${slug}`, false, true),
-            fetchWithCache(`${SOURCES.ophim.api}/phim/${slug}`, false, true),
-            fetchWithCache(`${SOURCES.nguonc.api}/film/${slug}`, false, true)
-        ]);
+        const { kkData, opData, ncData } = await loadAllSourcesForSlug(slug);
+        const mergedList = mergeEpisodesDescending(kkData, opData, ncData);
 
-        const kkVal = kkRes.status === "fulfilled" ? kkRes.value : null;
-        const opVal = opRes.status === "fulfilled" ? opRes.value : null;
-        const ncVal = ncRes.status === "fulfilled" ? ncRes.value : null;
+        const matchedMetaEp = mergedList.find(e => e.slug === epSlug);
+        const targetNum = matchedMetaEp && !Number.isNaN(matchedMetaEp.num)
+            ? matchedMetaEp.num
+            : extractEpisodeNumber(epSlug);
 
         const originName =
-            getStandardMovie(kkVal)?.origin_name ||
-            getStandardMovie(opVal)?.origin_name ||
-            getNguonCMovie(ncVal)?.original_name ||
+            getMovieObj(kkData)?.origin_name ||
+            getMovieObj(opData)?.origin_name ||
+            getMovieObj(ncData)?.original_name ||
             "";
 
-        const nyaaStreams = await searchNyaaTorrents(originName, targetEpNum);
+        const nyaaStreams = await searchNyaaTorrents(originName, targetNum);
         const streams = [...nyaaStreams];
 
-        const matchesEpisode = (ep) => {
-            const epNorm = normalizeEp(ep?.name || ep?.slug);
-            const cleanEpSlug = String(ep?.slug || "").replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
-            return ep?.slug === epSlug || cleanEpSlug === epSlug || (targetEpNum && epNorm === targetEpNum);
+        const isEpMatch = (ep) => {
+            const epCleanSlug = String(ep?.slug || "").replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
+            if (ep?.slug && ep.slug === epSlug) return true;
+            if (epCleanSlug && epCleanSlug === epSlug) return true;
+            if (matchedMetaEp && cleanEpisodeTitle(ep?.name) === matchedMetaEp.name) return true;
+            if (!Number.isNaN(targetNum)) {
+                const n = extractEpisodeNumber(ep?.name) ?? extractEpisodeNumber(ep?.slug);
+                if (!Number.isNaN(n) && n === targetNum) return true;
+            }
+            return false;
         };
 
-        for (const server of getNguonCServers(ncVal)) {
-            const list = server.items || server.server_data || [];
-            const found = Array.isArray(list) ? list.find(matchesEpisode) : null;
-            const url = found?.m3u8 || found?.link_m3u8;
-            if (url) {
-                const epLabel = cleanEpisodeTitle(found.name) || targetEpNum;
-                streams.push({
-                    name: "NguonC Vietsub",
-                    title: `🇻🇳 ${server.server_name || "NguonC"} - Tập ${epLabel} (1080p)`,
-                    url
-                });
+        const pushSourceStreams = (data, labelPrefix, icon) => {
+            for (const srv of getServersList(data)) {
+                const list = srv?.items || srv?.server_data || [];
+                if (!Array.isArray(list)) continue;
+                const found = list.find(isEpMatch);
+                const streamUrl = found?.m3u8 || found?.link_m3u8 || found?.url;
+                if (streamUrl) {
+                    const epText = cleanEpisodeTitle(found.name) || (!Number.isNaN(targetNum) ? targetNum : epSlug);
+                    streams.push({
+                        name: labelPrefix,
+                        title: `${icon} ${srv.server_name || labelPrefix} - Tập ${epText}`,
+                        url: streamUrl
+                    });
+                }
             }
-        }
+        };
 
-        for (const server of getStandardServers(opVal)) {
-            const list = server.server_data || server.items || [];
-            const found = Array.isArray(list) ? list.find(matchesEpisode) : null;
-            const url = found?.link_m3u8 || found?.m3u8;
-            if (url) {
-                const epLabel = cleanEpisodeTitle(found.name) || targetEpNum;
-                streams.push({
-                    name: "OPhim Vietsub",
-                    title: `🇻🇳 ${server.server_name || "OPhim"} - Tập ${epLabel} (1080p)`,
-                    url
-                });
-            }
-        }
+        pushSourceStreams(ncData, "NguonC Vietsub", "🇻🇳");
+        pushSourceStreams(opData, "OPhim Vietsub", "🇻🇳");
+        pushSourceStreams(kkData, "KKPhim Vietsub", "🇻🇳");
 
-        for (const server of getStandardServers(kkVal)) {
-            const list = server.server_data || server.items || [];
-            const found = Array.isArray(list) ? list.find(matchesEpisode) : null;
-            const url = found?.link_m3u8 || found?.m3u8;
-            if (url) {
-                const epLabel = cleanEpisodeTitle(found.name) || targetEpNum;
-                streams.push({
-                    name: "KKPhim Vietsub",
-                    title: `🇻🇳 ${server.server_name || "KKPhim"} - Tập ${epLabel} (1080p)`,
-                    url
-                });
-            }
-        }
-
-        return { streams };
+        return { streams, cacheMaxAge: 0 };
     } catch (err) {
         console.error("Stream Error:", err.message);
-        return { streams: [] };
+        return { streams: [], cacheMaxAge: 0 };
     }
 });
 
