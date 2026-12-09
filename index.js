@@ -192,4 +192,262 @@ async function searchNyaaTorrents(originName, epNum) {
 }
 
 const manifest = {
-    id: "community.dong
+    id: "community.donghua3d.vn",
+    version: "3.0.3",
+    name: "Hoạt Hình 3D Trung Quốc (4K Torrent + Vietsub)",
+    description: "Gộp Nyaa.si (4K/1080p gốc) + NguonC + OPhim + KKPhim",
+    resources: ["catalog", "meta", "stream"],
+    types: ["series"],
+    idPrefixes: ["dh3d:"],
+    catalogs: [
+        {
+            type: "series",
+            id: "donghua-moi-cap-nhat",
+            name: "Hoạt Hình 3D Mới Cập Nhật",
+            extra: [
+                { name: "search", isRequired: false },
+                { name: "skip", isRequired: false }
+            ]
+        },
+        {
+            type: "series",
+            id: "donghua-ophim",
+            name: "Hoạt Hình 3D (Nguồn OPhim)",
+            extra: [{ name: "skip", isRequired: false }]
+        },
+        {
+            type: "series",
+            id: "donghua-nguonc",
+            name: "Hoạt Hình 3D (Nguồn NguonC)",
+            extra: [{ name: "skip", isRequired: false }]
+        }
+    ]
+};
+
+const builder = new addonBuilder(manifest);
+
+// 1. DANH MỤC & TÌM KIẾM
+builder.defineCatalogHandler(async ({ id, extra }) => {
+    try {
+        const skip = parseInt(extra.skip) || 0;
+        const page = Math.floor(skip / PAGE_LIMIT) + 1;
+
+        if (extra.search) {
+            const kw = encodeURIComponent(extra.search);
+            const [kkRes, opRes, ncRes] = await Promise.allSettled([
+                fetchWithCache(`${SOURCES.kkphim.api}/v1/api/tim-kiem?keyword=${kw}&limit=24`),
+                fetchWithCache(`${SOURCES.ophim.api}/v1/api/tim-kiem?keyword=${kw}&limit=24`),
+                fetchWithCache(`${SOURCES.nguonc.api}/films/search?keyword=${kw}`)
+            ]);
+
+            const mergedMap = new Map();
+            const addItems = (items, imgBase, isNguonC = false) => {
+                for (const item of items) {
+                    if (!item?.slug || mergedMap.has(item.slug)) continue;
+                    const isChina = isNguonC ? true : (isChineseDonghua(item) || item.type === "hoathinh");
+                    if (!isChina) continue;
+
+                    mergedMap.set(item.slug, {
+                        id: `dh3d:${item.slug}`,
+                        type: "series",
+                        name: item.name,
+                        poster: formatPoster(item.poster_url || item.thumb_url, imgBase),
+                        description: `${item.origin_name || item.original_name || ""} - ${item.episode_current || item.current_episode || ""}`
+                    });
+                }
+            };
+
+            if (kkRes.status === "fulfilled") addItems(kkRes.value?.data?.items || [], SOURCES.kkphim.img);
+            if (opRes.status === "fulfilled") addItems(opRes.value?.data?.items || [], SOURCES.ophim.img);
+            if (ncRes.status === "fulfilled") addItems(ncRes.value?.items || [], "", true);
+
+            return { metas: Array.from(mergedMap.values()) };
+        }
+
+        if (id === "donghua-ophim") {
+            const json = await fetchWithCache(`${SOURCES.ophim.api}/v1/api/danh-sach/hoat-hinh?page=${page}&country=trung-quoc&limit=${PAGE_LIMIT}`);
+            const items = json?.data?.items || [];
+            return {
+                metas: items.map(item => ({
+                    id: `dh3d:${item.slug}`,
+                    type: "series",
+                    name: item.name,
+                    poster: formatPoster(item.poster_url || item.thumb_url, SOURCES.ophim.img),
+                    description: `${item.origin_name || ""} (${item.year || ""}) - ${item.episode_current || ""}`
+                }))
+            };
+        }
+
+        if (id === "donghua-nguonc") {
+            const json = await fetchWithCache(`${SOURCES.nguonc.api}/films/danh-sach/hoat-hinh?page=${page}`);
+            const items = json?.items || [];
+            return {
+                metas: items.map(item => ({
+                    id: `dh3d:${item.slug}`,
+                    type: "series",
+                    name: item.name,
+                    poster: formatPoster(item.poster_url || item.thumb_url),
+                    description: `${item.original_name || ""} - ${item.current_episode || ""}`
+                }))
+            };
+        }
+
+        const json = await fetchWithCache(`${SOURCES.kkphim.api}/v1/api/danh-sach/hoat-hinh?page=${page}&country=trung-quoc&limit=${PAGE_LIMIT}`);
+        let items = json?.data?.items || [];
+
+        if (items.length === 0) {
+            const startPage = (page - 1) * 3 + 1;
+            const pages = await Promise.all([
+                fetchWithCache(`${SOURCES.kkphim.api}/v1/api/danh-sach/hoat-hinh?page=${startPage}&limit=64`),
+                fetchWithCache(`${SOURCES.kkphim.api}/v1/api/danh-sach/hoat-hinh?page=${startPage + 1}&limit=64`),
+                fetchWithCache(`${SOURCES.kkphim.api}/v1/api/danh-sach/hoat-hinh?page=${startPage + 2}&limit=64`)
+            ]);
+            items = pages.flatMap(p => p?.data?.items || []).filter(isChineseDonghua);
+        }
+
+        return {
+            metas: items.map(item => ({
+                id: `dh3d:${item.slug}`,
+                type: "series",
+                name: item.name,
+                poster: formatPoster(item.poster_url || item.thumb_url, SOURCES.kkphim.img),
+                description: `${item.origin_name || ""} (${item.year || ""}) - ${item.episode_current || ""}`
+            }))
+        };
+    } catch (err) {
+        console.error("Catalog Error:", err.message);
+        return { metas: [] };
+    }
+});
+
+// 2. CHI TIẾT PHIM: GỘP TẬP TỪ CẢ 3 NGUỒN & ÉP TẬP MỚI NHẤT LÊN TRÊN ĐẦU
+builder.defineMetaHandler(async ({ id }) => {
+    try {
+        const slug = id.replace("dh3d:", "");
+        const [kkRes, opRes, ncRes] = await Promise.allSettled([
+            fetchWithCache(`${SOURCES.kkphim.api}/phim/${slug}`),
+            fetchWithCache(`${SOURCES.ophim.api}/phim/${slug}`),
+            fetchWithCache(`${SOURCES.nguonc.api}/film/${slug}`)
+        ]);
+
+        const kkData = kkRes.status === "fulfilled" && kkRes.value?.movie ? kkRes.value : null;
+        const opData = opRes.status === "fulfilled" && opRes.value?.movie ? opRes.value : null;
+        const ncData = ncRes.status === "fulfilled" && ncRes.value?.movie ? ncRes.value : null;
+
+        const movie = kkData?.movie || opData?.movie || ncData?.movie;
+        if (!movie) return { meta: null };
+
+        const imgBase = kkData ? SOURCES.kkphim.img : (opData ? SOURCES.ophim.img : "");
+
+        const mergedEpisodes = mergeEpisodesFromAllSources(kkData, opData, ncData);
+
+        const videos = [...mergedEpisodes].reverse().map((ep, index) => ({
+            id: `dh3d:${slug}:${ep.slug}`,
+            title: `Tập ${ep.name}`,
+            season: 1,
+            episode: index + 1,
+            released: new Date(Date.now() - index * 60000).toISOString()
+        }));
+
+        return {
+            meta: {
+                id,
+                type: "series",
+                name: movie.name,
+                poster: formatPoster(movie.poster_url, imgBase),
+                background: formatPoster(movie.thumb_url || movie.poster_url, imgBase),
+                description: (movie.content || movie.description || "").replace(/<[^>]*>?/gm, ""),
+                releaseInfo: `${movie.year || ""}`,
+                genres: (movie.category || []).map(c => c.name),
+                videos
+            },
+            cacheMaxAge: 0
+        };
+    } catch (err) {
+        console.error("Meta Error:", err.message);
+        return { meta: null };
+    }
+});
+
+// 3. GỘP STREAM: NYAA TORRENT (4K/1080p) -> NGUONC -> OPHIM -> KKPHIM
+builder.defineStreamHandler(async ({ id }) => {
+    try {
+        const [, slug, epSlug] = id.split(":");
+        const targetEpNum = normalizeEp(epSlug);
+
+        const [kkRes, opRes, ncRes] = await Promise.allSettled([
+            fetchWithCache(`${SOURCES.kkphim.api}/phim/${slug}`),
+            fetchWithCache(`${SOURCES.ophim.api}/phim/${slug}`),
+            fetchWithCache(`${SOURCES.nguonc.api}/film/${slug}`)
+        ]);
+
+        const kkVal = kkRes.status === "fulfilled" ? kkRes.value : null;
+        const opVal = opRes.status === "fulfilled" ? opRes.value : null;
+        const ncVal = ncRes.status === "fulfilled" ? ncRes.value : null;
+
+        const originName =
+            kkVal?.movie?.origin_name ||
+            opVal?.movie?.origin_name ||
+            ncVal?.movie?.original_name ||
+            "";
+
+        const nyaaStreams = await searchNyaaTorrents(originName, targetEpNum);
+        const streams = [...nyaaStreams];
+
+        if (ncVal?.movie?.episodes) {
+            for (const server of ncVal.movie.episodes) {
+                const found = (server.items || []).find(
+                    ep => ep.slug === epSlug || normalizeEp(ep.name) === targetEpNum
+                );
+                if (found?.m3u8) {
+                    const epLabel = cleanEpisodeTitle(found.name) || targetEpNum;
+                    streams.push({
+                        name: "NguonC Vietsub",
+                        title: `🇻🇳 ${server.server_name} - Tập ${epLabel} (1080p)`,
+                        url: found.m3u8
+                    });
+                }
+            }
+        }
+
+        if (opVal?.episodes) {
+            for (const server of opVal.episodes) {
+                const found = (server.server_data || []).find(
+                    ep => ep.slug === epSlug || normalizeEp(ep.name) === targetEpNum
+                );
+                if (found?.link_m3u8) {
+                    const epLabel = cleanEpisodeTitle(found.name) || targetEpNum;
+                    streams.push({
+                        name: "OPhim Vietsub",
+                        title: `🇻🇳 ${server.server_name} - Tập ${epLabel} (1080p)`,
+                        url: found.link_m3u8
+                    });
+                }
+            }
+        }
+
+        if (kkVal?.episodes) {
+            for (const server of kkVal.episodes) {
+                const found = (server.server_data || []).find(
+                    ep => ep.slug === epSlug || normalizeEp(ep.name) === targetEpNum
+                );
+                if (found?.link_m3u8) {
+                    const epLabel = cleanEpisodeTitle(found.name) || targetEpNum;
+                    streams.push({
+                        name: "KKPhim Vietsub",
+                        title: `🇻🇳 ${server.server_name} - Tập ${epLabel} (1080p)`,
+                        url: found.link_m3u8
+                    });
+                }
+            }
+        }
+
+        return { streams };
+    } catch (err) {
+        console.error("Stream Error:", err.message);
+        return { streams: [] };
+    }
+});
+
+const PORT = process.env.PORT || 7000;
+serveHTTP(builder.getInterface(), { port: PORT });
