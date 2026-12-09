@@ -2,6 +2,7 @@ const { addonBuilder, serveHTTP } = require("stremio-addon-sdk");
 
 const API_BASE = "https://phimapi.com";
 const IMG_BASE = "https://phimimg.com/";
+const PAGE_LIMIT = 64; // Lấy tối đa 64 phim mỗi lần cuộn trang
 
 const cache = new Map();
 const CACHE_TTL = 10 * 60 * 1000;
@@ -31,9 +32,9 @@ function formatPoster(url) {
 
 const manifest = {
     id: "community.donghua3d.vn",
-    version: "1.0.1",
+    version: "1.0.2",
     name: "Hoạt Hình 3D Trung Quốc",
-    description: "Tổng hợp Tu Tiên, Huyền Huyễn 3D Vietsub không quảng cáo",
+    description: "Tổng hợp toàn bộ Tu Tiên, Huyền Huyễn 3D Vietsub không quảng cáo",
     resources: ["catalog", "meta", "stream"],
     types: ["series"],
     idPrefixes: ["dh3d:"],
@@ -46,6 +47,14 @@ const manifest = {
                 { name: "search", isRequired: false },
                 { name: "skip", isRequired: false }
             ]
+        },
+        {
+            type: "series",
+            id: "tat-ca-hoat-hinh",
+            name: "Tất Cả Hoạt Hình (Trung - Nhật - Âu Mỹ)",
+            extra: [
+                { name: "skip", isRequired: false }
+            ]
         }
     ]
 };
@@ -55,34 +64,41 @@ const builder = new addonBuilder(manifest);
 builder.defineCatalogHandler(async ({ id, extra }) => {
     try {
         const skip = parseInt(extra.skip) || 0;
-        const page = Math.floor(skip / 24) + 1;
+        const page = Math.floor(skip / PAGE_LIMIT) + 1;
         let url = "";
 
         if (extra.search) {
-            url = `${API_BASE}/v1/api/tim-kiem?keyword=${encodeURIComponent(extra.search)}&limit=24`;
+            url = `${API_BASE}/v1/api/tim-kiem?keyword=${encodeURIComponent(extra.search)}&limit=${PAGE_LIMIT}`;
+        } else if (id === "tat-ca-hoat-hinh") {
+            url = `${API_BASE}/v1/api/danh-sach/hoat-hinh?page=${page}&limit=${PAGE_LIMIT}`;
         } else {
-            // Bỏ tham số country=trung-quoc để tránh API trả về rỗng, lọc trực tiếp bằng JS bên dưới
-            url = `${API_BASE}/v1/api/danh-sach/hoat-hinh?page=${page}&limit=24`;
+            // Gọi trực tiếp bộ lọc quốc gia Trung Quốc của KKPhim để trả về đủ 64 phim/trang
+            url = `${API_BASE}/v1/api/danh-sach/hoat-hinh?page=${page}&country=trung-quoc&limit=${PAGE_LIMIT}`;
         }
 
-        console.log("Fetching URL:", url);
         const json = await fetchWithCache(url);
-        const items = json?.data?.items || json?.items || [];
-        console.log("Items count:", items.length);
+        let items = json?.data?.items || json?.items || [];
 
-        const metas = items
-            .filter(item => {
-                const countries = item.country || [];
-                const isChina = countries.some(c => c.slug === "trung-quoc" || c.name?.includes("Trung Quốc"));
-                return extra.search ? (isChina || item.type === "hoathinh") : isChina;
-            })
-            .map(item => ({
-                id: `dh3d:${item.slug}`,
-                type: "series",
-                name: item.name,
-                poster: formatPoster(item.poster_url || item.thumb_url),
-                description: `${item.origin_name || ""} (${item.year || ""}) - ${item.episode_current || ""}`
-            }));
+        // Dự phòng: Nếu tham số country trả về rỗng, tự động lấy danh sách tổng hợp của 3 trang liên tiếp để bù đủ phim
+        if (items.length === 0 && !extra.search && id === "donghua-moi-cap-nhat") {
+            const startPage = (page - 1) * 3 + 1;
+            const pages = await Promise.all([
+                fetchWithCache(`${API_BASE}/v1/api/danh-sach/hoat-hinh?page=${startPage}&limit=64`),
+                fetchWithCache(`${API_BASE}/v1/api/danh-sach/hoat-hinh?page=${startPage + 1}&limit=64`),
+                fetchWithCache(`${API_BASE}/v1/api/danh-sach/hoat-hinh?page=${startPage + 2}&limit=64`)
+            ]);
+            items = pages
+                .flatMap(p => p?.data?.items || p?.items || [])
+                .filter(item => (item.country || []).some(c => c.slug === "trung-quoc" || c.name?.includes("Trung Quốc")));
+        }
+
+        const metas = items.map(item => ({
+            id: `dh3d:${item.slug}`,
+            type: "series",
+            name: item.name,
+            poster: formatPoster(item.poster_url || item.thumb_url),
+            description: `${item.origin_name || ""} (${item.year || ""}) - ${item.episode_current || ""}`
+        }));
 
         return { metas };
     } catch (err) {
