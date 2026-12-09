@@ -76,7 +76,6 @@ function cleanEpisodeTitle(name) {
     return String(name || "").replace(/^tập\s*/i, "").trim();
 }
 
-// Gom tất cả server_data / items của mọi server trong 1 nguồn API
 function extractAllEpisodesFromSource(data, isNguonC = false) {
     if (!data) return [];
     const rawList = [];
@@ -104,7 +103,7 @@ function extractAllEpisodesFromSource(data, isNguonC = false) {
     return rawList;
 }
 
-// Gộp tập từ cả 3 nguồn, loại bỏ trùng lặp theo khóa chuẩn hóa
+// Gộp tập từ cả 3 nguồn và sắp xếp GIẢM DẦN (tập mới nhất / số lớn nhất nằm trên đầu)
 function mergeEpisodesFromAllSources(kkData, opData, ncData) {
     const allRaw = [
         ...extractAllEpisodesFromSource(kkData, false),
@@ -130,12 +129,12 @@ function mergeEpisodesFromAllSources(kkData, opData, ncData) {
 
     const merged = Array.from(epMap.values());
 
-    // Sắp xếp theo số tập tăng dần trước, rồi mới đảo ngược để tập mới nhất nằm trên đầu
+    // Sắp xếp giảm dần: số tập lớn/mới nhất lên trên trước
     merged.sort((a, b) => {
         if (!Number.isNaN(a.num) && !Number.isNaN(b.num)) {
-            if (a.num !== b.num) return a.num - b.num;
+            if (a.num !== b.num) return b.num - a.num;
         }
-        return String(a.name).localeCompare(String(b.name), undefined, { numeric: true });
+        return String(b.name).localeCompare(String(a.name), undefined, { numeric: true });
     });
 
     return merged;
@@ -193,7 +192,7 @@ async function searchNyaaTorrents(originName, epNum) {
 
 const manifest = {
     id: "community.donghua3d.vn",
-    version: "3.0.3",
+    version: "3.0.4",
     name: "Hoạt Hình 3D Trung Quốc (4K Torrent + Vietsub)",
     description: "Gộp Nyaa.si (4K/1080p gốc) + NguonC + OPhim + KKPhim",
     resources: ["catalog", "meta", "stream"],
@@ -320,7 +319,7 @@ builder.defineCatalogHandler(async ({ id, extra }) => {
     }
 });
 
-// 2. CHI TIẾT PHIM: GỘP TẬP TỪ CẢ 3 NGUỒN & ÉP TẬP MỚI NHẤT LÊN TRÊN ĐẦU
+// 2. CHI TIẾT PHIM: GỘP TẬP TỪ CẢ 3 NGUỒN & TẬP MỚI NHẤT NẰM TRÊN ĐẦU (episode: 1)
 builder.defineMetaHandler(async ({ id }) => {
     try {
         const slug = id.replace("dh3d:", "");
@@ -341,7 +340,7 @@ builder.defineMetaHandler(async ({ id }) => {
 
         const mergedEpisodes = mergeEpisodesFromAllSources(kkData, opData, ncData);
 
-        const videos = [...mergedEpisodes].reverse().map((ep, index) => ({
+        const videos = mergedEpisodes.map((ep, index) => ({
             id: `dh3d:${slug}:${ep.slug}`,
             title: `Tập ${ep.name}`,
             season: 1,
