@@ -17,10 +17,10 @@ const SOURCES = {
     }
 };
 
-// Tăng số lượng phim mỗi lần tải để hiện được nhiều phim hoạt hình Trung Quốc hơn
 const PAGE_LIMIT = 100;
 const cache = new Map();
-const CACHE_TTL = 10 * 60 * 1000;
+// Giảm cache server xuống 30 giây để bắt tập mới nhanh hơn
+const CACHE_TTL = 30 * 1000;
 
 async function fetchWithCache(url, isText = false) {
     const now = Date.now();
@@ -70,11 +70,23 @@ function isChineseDonghua(item) {
     return /[\u4e00-\u9fff]/.test(text);
 }
 
+// Trích xuất số tập chính xác hơn (hỗ trợ cả "Tập 170", "170", "Ep 170", "tap-170")
+function extractEpisodeNumber(val) {
+    if (!val) return NaN;
+    const str = String(val)
+        .replace(/^tập\s*/i, "")
+        .replace(/^tap-\s*/i, "")
+        .replace(/^ep(?:isode)?\s*/i, "")
+        .trim();
+    const match = str.match(/(\d+(?:\.\d+)?)/);
+    return match ? parseFloat(match[1]) : NaN;
+}
+
 function normalizeEp(val) {
     if (!val) return "";
-    const str = String(val).toLowerCase().replace(/^tap-|^tập\s*/i, "").trim();
-    const numMatch = str.match(/^0*(\d+)/);
-    return numMatch ? numMatch[1] : str;
+    const num = extractEpisodeNumber(val);
+    if (!Number.isNaN(num)) return String(num);
+    return String(val).toLowerCase().replace(/^tap-|^tập\s*/i, "").trim();
 }
 
 function cleanEpisodeTitle(name) {
@@ -90,7 +102,10 @@ function extractAllEpisodesFromSource(data, isNguonC = false) {
         for (const server of servers) {
             for (const ep of (server.items || [])) {
                 if (ep?.slug || ep?.name) {
-                    rawList.push({ name: ep.name, slug: ep.slug || normalizeEp(ep.name) });
+                    rawList.push({
+                        name: ep.name,
+                        slug: ep.slug || normalizeEp(ep.name)
+                    });
                 }
             }
         }
@@ -99,7 +114,10 @@ function extractAllEpisodesFromSource(data, isNguonC = false) {
         for (const server of servers) {
             for (const ep of (server.server_data || [])) {
                 if (ep?.slug || ep?.name) {
-                    rawList.push({ name: ep.name, slug: ep.slug || normalizeEp(ep.name) });
+                    rawList.push({
+                        name: ep.name,
+                        slug: ep.slug || normalizeEp(ep.name)
+                    });
                 }
             }
         }
@@ -108,7 +126,7 @@ function extractAllEpisodesFromSource(data, isNguonC = false) {
     return rawList;
 }
 
-// Gộp tập từ cả 3 nguồn và sắp xếp GIẢM DẦN (tập mới nhất / số lớn nhất nằm trên đầu)
+// Gộp tập từ cả 3 nguồn, giữ tập có tên/số lớn nhất lên đầu
 function mergeEpisodesFromAllSources(kkData, opData, ncData) {
     const allRaw = [
         ...extractAllEpisodesFromSource(kkData, false),
@@ -118,27 +136,37 @@ function mergeEpisodesFromAllSources(kkData, opData, ncData) {
 
     const epMap = new Map();
 
-    for (const ep of allRaw) {
-        const cleanedName = cleanEpisodeTitle(ep.name);
-        const normNum = normalizeEp(cleanedName || ep.slug);
-        const key = normNum ? `ep:${normNum}` : `slug:${String(ep.slug).toLowerCase()}`;
+    allRaw.forEach((ep, idx) => {
+        const cleanedName = cleanEpisodeTitle(ep.name) || String(ep.slug || idx + 1);
+        const epNum = extractEpisodeNumber(cleanedName) ?? extractEpisodeNumber(ep.slug);
+        const key = !Number.isNaN(epNum)
+            ? `num:${epNum}`
+            : `raw:${cleanedName.toLowerCase()}|${String(ep.slug || "").toLowerCase()}`;
 
         if (!epMap.has(key)) {
             epMap.set(key, {
-                name: cleanedName || ep.slug,
-                slug: ep.slug || normNum,
-                num: normNum ? parseInt(normNum, 10) : NaN
+                name: cleanedName,
+                slug: ep.slug || (!Number.isNaN(epNum) ? String(epNum) : cleanedName),
+                num: epNum,
+                order: idx
             });
         }
-    }
+    });
 
     const merged = Array.from(epMap.values());
 
+    // Tập có số lớn nhất nằm trên đầu; nếu không có số thì xếp lên đầu theo thứ tự mới
     merged.sort((a, b) => {
-        if (!Number.isNaN(a.num) && !Number.isNaN(b.num)) {
-            if (a.num !== b.num) return b.num - a.num;
+        const aHasNum = !Number.isNaN(a.num);
+        const bHasNum = !Number.isNaN(b.num);
+
+        if (aHasNum && bHasNum) {
+            if (b.num !== a.num) return b.num - a.num;
+            return b.order - a.order;
         }
-        return String(b.name).localeCompare(String(a.name), undefined, { numeric: true });
+        if (!aHasNum && bHasNum) return -1;
+        if (aHasNum && !bHasNum) return 1;
+        return b.order - a.order;
     });
 
     return merged;
@@ -196,7 +224,7 @@ async function searchNyaaTorrents(originName, epNum) {
 
 const manifest = {
     id: "community.donghua3d.vn",
-    version: "3.0.6",
+    version: "3.0.7",
     name: "Hoạt Hình 3D Trung Quốc (4K Torrent + Vietsub)",
     description: "Gộp Nyaa.si (4K/1080p gốc) + NguonC + OPhim + KKPhim",
     resources: ["catalog", "meta", "stream"],
@@ -229,7 +257,7 @@ const manifest = {
 
 const builder = new addonBuilder(manifest);
 
-// 1. DANH MỤC & TÌM KIẾM (LẤY TRỌN VẸN PHIM TỪ CẢ 3 NGUỒN)
+// 1. DANH MỤC & TÌM KIẾM
 builder.defineCatalogHandler(async ({ id, extra }) => {
     try {
         const skip = parseInt(extra.skip) || 0;
@@ -266,7 +294,7 @@ builder.defineCatalogHandler(async ({ id, extra }) => {
             if (opRes.status === "fulfilled") addItems(opRes.value?.data?.items || [], SOURCES.ophim.img, "OPhim");
             if (kkRes.status === "fulfilled") addItems(kkRes.value?.data?.items || [], SOURCES.kkphim.img, "KKPhim");
 
-            return { metas: Array.from(mergedMap.values()) };
+            return { metas: Array.from(mergedMap.values()), cacheMaxAge: 30 };
         }
 
         if (id === "donghua-ophim") {
@@ -279,7 +307,8 @@ builder.defineCatalogHandler(async ({ id, extra }) => {
                     name: item.name,
                     poster: formatPoster(item.poster_url || item.thumb_url, SOURCES.ophim.img),
                     description: `${item.origin_name || ""} (${item.year || ""}) - ${item.episode_current || ""}`
-                }))
+                })),
+                cacheMaxAge: 30
             };
         }
 
@@ -293,11 +322,11 @@ builder.defineCatalogHandler(async ({ id, extra }) => {
                     name: item.name,
                     poster: formatPoster(item.poster_url || item.thumb_url),
                     description: `${item.original_name || ""} - ${item.current_episode || ""}`
-                }))
+                })),
+                cacheMaxAge: 30
             };
         }
 
-        // Catalog chính: lấy đầy đủ tất cả phim hoạt hình Trung Quốc từ cả 3 nguồn ở trang tương ứng
         const [ncRes, opRes, kkRes] = await Promise.allSettled([
             fetchWithCache(`${SOURCES.nguonc.api}/films/danh-sach/hoat-hinh?page=${page}`),
             fetchWithCache(`${SOURCES.ophim.api}/v1/api/danh-sach/hoat-hinh?page=${page}&country=trung-quoc&limit=${PAGE_LIMIT}`),
@@ -327,14 +356,14 @@ builder.defineCatalogHandler(async ({ id, extra }) => {
         if (opRes.status === "fulfilled") pushMerged(opRes.value?.data?.items || [], SOURCES.ophim.img, "OPhim");
         if (kkRes.status === "fulfilled") pushMerged(kkRes.value?.data?.items || [], SOURCES.kkphim.img, "KKPhim");
 
-        return { metas: Array.from(mergedCatalog.values()) };
+        return { metas: Array.from(mergedCatalog.values()), cacheMaxAge: 30 };
     } catch (err) {
         console.error("Catalog Error:", err.message);
         return { metas: [] };
     }
 });
 
-// 2. CHI TIẾT PHIM: GỘP TẬP TỪ CẢ 3 NGUỒN & TẬP MỚI NHẤT NẰM TRÊN ĐẦU (episode: 1)
+// 2. CHI TIẾT PHIM: GỘP TẬP TỪ CẢ 3 NGUỒN & TẬP MỚI NHẤT NẰM TRÊN ĐẦU
 builder.defineMetaHandler(async ({ id }) => {
     try {
         const slug = id.replace("dh3d:", "");
@@ -448,20 +477,4 @@ builder.defineStreamHandler(async ({ id }) => {
                 if (found?.link_m3u8) {
                     const epLabel = cleanEpisodeTitle(found.name) || targetEpNum;
                     streams.push({
-                        name: "KKPhim Vietsub",
-                        title: `🇻🇳 ${server.server_name} - Tập ${epLabel} (1080p)`,
-                        url: found.link_m3u8
-                    });
-                }
-            }
-        }
-
-        return { streams };
-    } catch (err) {
-        console.error("Stream Error:", err.message);
-        return { streams: [] };
-    }
-});
-
-const PORT = process.env.PORT || 7000;
-serveHTTP(builder.getInterface(), { port: PORT });
+                        name: "KK
