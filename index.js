@@ -21,28 +21,29 @@ const PAGE_LIMIT = 48;
 const cache = new Map();
 const CACHE_TTL = 10 * 60 * 1000;
 
-async function fetchWithCache(url) {
+async function fetchWithCache(url, isText = false) {
     const now = Date.now();
-    if (cache.has(url)) {
-        const cached = cache.get(url);
+    const cacheKey = `${isText ? "TXT:" : "JSON:"}${url}`;
+    if (cache.has(cacheKey)) {
+        const cached = cache.get(cacheKey);
         if (now - cached.time < CACHE_TTL) return cached.data;
     }
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 8000); // Giới hạn 8s tránh treo nếu 1 nguồn chậm
+    const timeout = setTimeout(() => controller.abort(), 8000);
 
     try {
         const res = await fetch(url, {
             signal: controller.signal,
             headers: {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                "Accept": "application/json"
+                "Accept": isText ? "application/rss+xml, text/xml, */*" : "application/json"
             }
         });
         clearTimeout(timeout);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        cache.set(url, { time: now, data });
+        const data = isText ? await res.text() : await res.json();
+        cache.set(cacheKey, { time: now, data });
         return data;
     } catch (err) {
         clearTimeout(timeout);
@@ -64,7 +65,6 @@ function isChineseDonghua(item) {
     );
 }
 
-// Chuẩn hóa số tập (ví dụ: "Tap 170", "tap-170", "170", "Tập 170 END" -> "170") để khớp giữa 3 nguồn
 function normalizeEp(val) {
     if (!val) return "";
     const str = String(val).toLowerCase().replace(/^tap-|^tập\s*/i, "").trim();
@@ -72,11 +72,66 @@ function normalizeEp(val) {
     return numMatch ? numMatch[1] : str;
 }
 
+// Hàm tìm kiếm và bóc tách link Torrent từ RSS của Nyaa.si
+async function searchNyaaTorrents(originName, epNum) {
+    if (!originName || !epNum) return [];
+    try {
+        // Làm sạch tên gốc (bỏ phần trong ngoặc như "(2023)" hay "Season 2") để tìm rộng hơn
+        const cleanTitle = originName.replace(/\([^)]*\)/g, "").trim();
+        const paddedEp = String(epNum).padStart(2, "0");
+        const query = `${cleanTitle} ${paddedEp}`;
+        const rssUrl = `https://nyaa.si/?page=rss&q=${encodeURIComponent(query)}&c=1_0&f=0`;
+
+        const xml = await fetchWithCache(rssUrl, true);
+        const itemBlocks = xml.match(/<item>[\s\S]*?<\/item>/g) || [];
+        const results = [];
+
+        for (const block of itemBlocks) {
+            const titleMatch = block.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/);
+            const hashMatch = block.match(/<nyaa:infoHash>([a-fA-F0-9]{40})<\/nyaa:infoHash>/);
+            const seedersMatch = block.match(/<nyaa:seeders>(\d+)<\/nyaa:seeders>/);
+            const sizeMatch = block.match(/<nyaa:size>([\s\S]*?)<\/nyaa:size>/);
+
+            if (!titleMatch || !hashMatch) continue;
+
+            const title = titleMatch[1].trim();
+            const infoHash = hashMatch[1].toLowerCase();
+            const seeders = seedersMatch ? parseInt(seedersMatch[1], 10) : 0;
+            const size = sizeMatch ? sizeMatch[1].trim() : "";
+
+            // Bỏ qua các torrent không có người seed
+            if (seeders <= 0) continue;
+
+            // Kiểm tra khớp số tập để tránh lấy nhầm tập khác
+            const epRegex = new RegExp(`(?:^|[\\s\\[\\-_E])0*${epNum}(?:v\\d)?(?:[\\s\\]\\-_\\.]|$)`, "i");
+            if (!epRegex.test(title)) continue;
+
+            const is4K = /2160p|4k/i.test(title);
+            const qualityTag = is4K ? "4K 2160p" : (/1080p/i.test(title) ? "1080p Gốc" : "HD");
+
+            results.push({
+                name: `Nyaa ${qualityTag}`,
+                title: `🧲 ${title}\n👤 Seeders: ${seeders} | 📦 ${size}`,
+                infoHash: infoHash,
+                seeders: seeders,
+                is4K: is4K
+            });
+        }
+
+        // Sắp xếp ưu tiên bản 4K trước, sau đó đến nhiều Seeders nhất
+        results.sort((a, b) => (b.is4K - a.is4K) || (b.seeders - a.seeders));
+        return results.slice(0, 6).map(({ name, title, infoHash }) => ({ name, title, infoHash }));
+    } catch (err) {
+        console.error("Nyaa Error:", err.message);
+        return [];
+    }
+}
+
 const manifest = {
     id: "community.donghua3d.vn",
-    version: "2.0.0",
-    name: "Hoạt Hình 3D Trung Quốc (Multi-Source)",
-    description: "Gộp 3 nguồn KKPhim + OPhim + NguonC - Tự động tổng hợp server Vietsub",
+    version: "3.0.0",
+    name: "Hoạt Hình 3D Trung Quốc (4K Torrent + Vietsub)",
+    description: "Gộp Nyaa.si (4K/1080p gốc) + NguonC + OPhim + KKPhim",
     resources: ["catalog", "meta", "stream"],
     types: ["series"],
     idPrefixes: ["dh3d:"],
@@ -84,7 +139,7 @@ const manifest = {
         {
             type: "series",
             id: "donghua-moi-cap-nhat",
-            name: "Hoạt Hình 3D (KKPhim + Tổng Hợp)",
+            name: "Hoạt Hình 3D Mới Cập Nhật",
             extra: [
                 { name: "search", isRequired: false },
                 { name: "skip", isRequired: false }
@@ -107,13 +162,12 @@ const manifest = {
 
 const builder = new addonBuilder(manifest);
 
-// 1. XỬ LÝ DANH MỤC & TÌM KIẾM GỘP 3 NGUỒN
+// 1. DANH MỤC & TÌM KIẾM
 builder.defineCatalogHandler(async ({ id, extra }) => {
     try {
         const skip = parseInt(extra.skip) || 0;
         const page = Math.floor(skip / PAGE_LIMIT) + 1;
 
-        // Tìm kiếm đồng thời trên cả 3 nguồn và gộp kết quả trùng slug
         if (extra.search) {
             const kw = encodeURIComponent(extra.search);
             const [kkRes, opRes, ncRes] = await Promise.allSettled([
@@ -123,11 +177,9 @@ builder.defineCatalogHandler(async ({ id, extra }) => {
             ]);
 
             const mergedMap = new Map();
-
             const addItems = (items, imgBase, isNguonC = false) => {
                 for (const item of items) {
                     if (!item?.slug || mergedMap.has(item.slug)) continue;
-                    // Ưu tiên phim Trung Quốc hoặc thể loại hoạt hình
                     const isChina = isNguonC ? true : (isChineseDonghua(item) || item.type === "hoathinh");
                     if (!isChina) continue;
 
@@ -148,7 +200,6 @@ builder.defineCatalogHandler(async ({ id, extra }) => {
             return { metas: Array.from(mergedMap.values()) };
         }
 
-        // Duyệt danh mục OPhim
         if (id === "donghua-ophim") {
             const json = await fetchWithCache(`${SOURCES.ophim.api}/v1/api/danh-sach/hoat-hinh?page=${page}&country=trung-quoc&limit=${PAGE_LIMIT}`);
             const items = json?.data?.items || [];
@@ -163,7 +214,6 @@ builder.defineCatalogHandler(async ({ id, extra }) => {
             };
         }
 
-        // Duyệt danh mục NguonC
         if (id === "donghua-nguonc") {
             const json = await fetchWithCache(`${SOURCES.nguonc.api}/films/danh-sach/hoat-hinh?page=${page}`);
             const items = json?.items || [];
@@ -178,7 +228,6 @@ builder.defineCatalogHandler(async ({ id, extra }) => {
             };
         }
 
-        // Duyệt danh mục chính: KKPhim (có dự phòng gom trang nếu thiếu)
         const json = await fetchWithCache(`${SOURCES.kkphim.api}/v1/api/danh-sach/hoat-hinh?page=${page}&country=trung-quoc&limit=${PAGE_LIMIT}`);
         let items = json?.data?.items || [];
 
@@ -207,7 +256,7 @@ builder.defineCatalogHandler(async ({ id, extra }) => {
     }
 });
 
-// 2. XỬ LÝ THÔNG TIN PHIM & CHỌN DANH SÁCH TẬP ĐẦY ĐỦ NHẤT TỪ 3 NGUỒN
+// 2. CHI TIẾT PHIM & DANH SÁCH TẬP
 builder.defineMetaHandler(async ({ id }) => {
     try {
         const slug = id.replace("dh3d:", "");
@@ -226,7 +275,6 @@ builder.defineMetaHandler(async ({ id }) => {
 
         const imgBase = kkData ? SOURCES.kkphim.img : (opData ? SOURCES.ophim.img : "");
 
-        // Lấy danh sách tập của từng nguồn để chọn bên nào có nhiều tập nhất làm danh sách chuẩn
         const kkEps = kkData?.episodes?.[0]?.server_data || [];
         const opEps = opData?.episodes?.[0]?.server_data || [];
         const ncEps = (ncData?.movie?.episodes?.[0]?.items || []).map(ep => ({
@@ -265,7 +313,7 @@ builder.defineMetaHandler(async ({ id }) => {
     }
 });
 
-// 3. GỘP LINK PHÁT TỪ CẢ 3 NGUỒN (KKPHIM + OPHIM + NGUONC) KHI BẤM VÀO TẬP
+// 3. GỘP STREAM: NYAA TORRENT (4K/1080p) -> NGUONC -> OPHIM -> KKPHIM
 builder.defineStreamHandler(async ({ id }) => {
     try {
         const [, slug, epSlug] = id.split(":");
@@ -277,41 +325,18 @@ builder.defineStreamHandler(async ({ id }) => {
             fetchWithCache(`${SOURCES.nguonc.api}/film/${slug}`)
         ]);
 
-        const streams = [];
+        // Lấy tên gốc tiếng Anh/Trung để tìm trên Nyaa.si
+        const originName =
+            kkRes.value?.movie?.origin_name ||
+            opRes.value?.movie?.origin_name ||
+            ncRes.value?.movie?.original_name ||
+            "";
 
-        // 1. Lấy link từ KKPhim
-        if (kkRes.status === "fulfilled" && kkRes.value?.episodes) {
-            for (const server of kkRes.value.episodes) {
-                const found = (server.server_data || []).find(
-                    ep => ep.slug === epSlug || normalizeEp(ep.name) === targetEpNum
-                );
-                if (found?.link_m3u8) {
-                    streams.push({
-                        name: "KKPhim",
-                        title: `${server.server_name} - Tập ${found.name} (HD/1080p)`,
-                        url: found.link_m3u8
-                    });
-                }
-            }
-        }
+        // Chạy tìm Torrent Nyaa song song
+        const nyaaStreams = await searchNyaaTorrents(originName, targetEpNum);
+        const streams = [...nyaaStreams];
 
-        // 2. Lấy link từ OPhim
-        if (opRes.status === "fulfilled" && opRes.value?.episodes) {
-            for (const server of opRes.value.episodes) {
-                const found = (server.server_data || []).find(
-                    ep => ep.slug === epSlug || normalizeEp(ep.name) === targetEpNum
-                );
-                if (found?.link_m3u8) {
-                    streams.push({
-                        name: "OPhim",
-                        title: `${server.server_name} - Tập ${found.name} (HD/1080p)`,
-                        url: found.link_m3u8
-                    });
-                }
-            }
-        }
-
-        // 3. Lấy link từ NguonC
+        // Ưu tiên 2: NguonC (thường nét nhất trong các nguồn Vietsub)
         if (ncRes.status === "fulfilled" && ncRes.value?.movie?.episodes) {
             for (const server of ncRes.value.movie.episodes) {
                 const found = (server.items || []).find(
@@ -319,9 +344,41 @@ builder.defineStreamHandler(async ({ id }) => {
                 );
                 if (found?.m3u8) {
                     streams.push({
-                        name: "NguonC",
-                        title: `${server.server_name} - Tập ${found.name} (HD/1080p)`,
+                        name: "NguonC Vietsub",
+                        title: `🇻🇳 ${server.server_name} - Tập ${found.name} (1080p)`,
                         url: found.m3u8
+                    });
+                }
+            }
+        }
+
+        // Ưu tiên 3: OPhim
+        if (opRes.status === "fulfilled" && opRes.value?.episodes) {
+            for (const server of opRes.value.episodes) {
+                const found = (server.server_data || []).find(
+                    ep => ep.slug === epSlug || normalizeEp(ep.name) === targetEpNum
+                );
+                if (found?.link_m3u8) {
+                    streams.push({
+                        name: "OPhim Vietsub",
+                        title: `🇻🇳 ${server.server_name} - Tập ${found.name} (1080p)`,
+                        url: found.link_m3u8
+                    });
+                }
+            }
+        }
+
+        // Ưu tiên 4: KKPhim
+        if (kkRes.status === "fulfilled" && kkRes.value?.episodes) {
+            for (const server of kkRes.value.episodes) {
+                const found = (server.server_data || []).find(
+                    ep => ep.slug === epSlug || normalizeEp(ep.name) === targetEpNum
+                );
+                if (found?.link_m3u8) {
+                    streams.push({
+                        name: "KKPhim Vietsub",
+                        title: `🇻🇳 ${server.server_name} - Tập ${found.name} (1080p)`,
+                        url: found.link_m3u8
                     });
                 }
             }
